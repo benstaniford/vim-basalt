@@ -270,3 +270,15 @@ def test_loads_with_packadd_after_startup(tmp_path, start, server):
                       "call timer_start(10, {-> execute('packadd vim-basalt')})")
     type_text(vim, "ix = ")
     vim.wait(GHOST, ["late"])
+
+
+def test_explain_runs_once_for_a_visual_selection(start, server):
+    server.replies = ["It counts."]
+    vim = start(text="".join(f"line {n}\n" for n in range(1, 61)))
+    # Further down than the conversation window has lines: a call per selected
+    # line would then fail with "Invalid range".
+    vim.keys("40GV10j:BasaltExplain\r")
+    vim.wait("!g:edit_in_progress && join(getbufline(bufnr('$'), 1, '$')) =~ 'It counts'")
+    assert "lines 40-50" in server.requests[0]["messages"][-1]["content"]
+    assert len(server.requests) == 1
+    assert "nvalid range" not in vim.eval("execute('messages')")
