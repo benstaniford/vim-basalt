@@ -1,0 +1,774 @@
+" vim-basalt.txt   For Vim version 8.0 or later  Last change: 2026-12-28
+
+                                                                  *vim-basalt*
+
+                     VIM-BASALT
+          based on vim-ollama by Gerhard Gappmeier
+
+==============================================================================
+CONTENTS:
+    1. Introduction                       |vim-basalt-intro|
+    2. Installation                       |vim-basalt-install|
+    3. Usage                              |vim-basalt-usage|
+    4. Commands                           |vim-basalt-commands|
+    5. Maps                               |vim-basalt-maps|
+    6. Configuration                      |vim-basalt-config|
+    7. Troubleshooting                    |vim-basalt-troubleshooting|
+    8. License                            |vim-basalt-license|
+
+==============================================================================
+1. Introduction                                             *vim-basalt-intro*
+
+vim-basalt completes code, chats, reviews and edits code in Vim, using models
+served by a Basalt server on your own hardware. It is derived from vim-ollama
+(https://github.com/gergap/vim-ollama) and works the same way, but talks to
+Basalt's OpenAI-compatible API only.
+
+==============================================================================
+2. Installation                                           *vim-basalt-install*
+
+Requirements: Vim 9.0.0185 or later with +python3, +job, +timers and
++textprop, and a python3 in $PATH. Neovim is not supported. The Python package
+"requests" is needed only for the webfetch and websearch tools of BasaltEdit.
+
+Install it as a Vim package:
+>
+    git clone https://github.com/benstaniford/vim-basalt \
+        ~/.vim/pack/plugins/start/vim-basalt
+<
+In an "opt" directory, load it with `:packadd vim-basalt`, at any time.
+
+Tell it where the server is:
+>
+    let g:basalt_host = 'http://localhost:8080'
+<
+If |g:basalt_host| is not set and there is no config file, a short setup wizard
+runs. It can be run again with `:Basalt setup`.
+
+==============================================================================
+3. Usage                                                    *vim-basalt-usage*
+
+Once installed, you can start using vim-basalt commands within Vim. The plugin
+will display completions automatically as ghost text. Hit the <Tab> key to
+accept the completion suggestion.
+
+You can also visually select parts of your code and use :BasaltEdit or the key
+`<leader>e` to start editing this code by using an LLM prompt. It can be useful, e.g.,
+for adding comments, translating text, refactoring code and much more.
+
+==============================================================================
+4. Commands                                              *vim-basalt-commands*
+
+The vim-basalt plugin provides the following commands:
+
+                                                                     *:Basalt*
+:Basalt
+    - Description: Sends commands to the plugin to change its state.
+    Available commands are:
+      - `setup`: Chooses the server and models, and saves them.
+      - `config`: Opens the config file, see |g:basalt_config_file|.
+      - `enable`: Enables AI tab completions.
+      - `disable`: Disables AI tab completions.
+      - `toggle`: Toggles the enabled state of the plugin.
+      - `status`: Shows which model the server has loaded.
+
+    - Usage:
+>
+        :Basalt [command]
+<
+    - Example:
+>
+        :Basalt disable
+<
+                                                                 *:BasaltChat*
+:BasaltChat
+    - Description: Creates a split window for interactive conversations with
+    the configured chat model. Use `:bd` to delete the chat buffer when you
+    don't need anymore.
+
+                                                               *:BasaltReview*
+:BasaltReview
+    - Description: Reviews the selected text. It opens a chat window like
+    BasaltChat, but with a predefined prompt that asks for a code review of
+    the selected text. The selection may be a few lines, a function or the
+    whole file (`:%BasaltReview`).
+
+    - Usage:
+>
+        :BasaltReview
+<
+                                                           *:BasaltSpellCheck*
+:BasaltSpellCheck
+    - Description: Checks the selected text for spelling errors.
+    Like BasaltReview, this command uses the BasaltChat window but with a
+    predefined prompt for spell checking. The selection may be a few lines, a
+    paragraph or the whole file (`:%BasaltSpellCheck`).
+
+    - Usage:
+>
+        :BasaltSpellCheck
+<
+                                                                 *:BasaltTask*
+:BasaltTask
+    - Description: Creates a chat window with a custom prompt. This command
+    also works on a range like `:BasaltReview` but takes an additional
+    argument for the prompt. The selected range will automatically be pasted
+    into the chat buffer. This command does not support tools; all
+    results are printed to the chat buffer and have to be copied manually.
+    See |:BasaltEdit| for more powerful edits.
+    - Usage:
+>
+        :BasaltTask [prompt]
+<
+    - Example:
+>
+        :BasaltTask "Add doxygen comments to all functions"
+<
+                                                                 *:BasaltEdit*
+:[range]BasaltEdit
+    - Description: Allows editing a selected text using the AI. This command
+    can work on a range or in workspace mode. In range mode the AI only
+    gets buffer tools and so can only edit the selected range inside a Vim
+    buffer. File edits are not allowed.
+    In workspace mode it can edit all files in the current directory.
+    Workspace mode also provides an `extract` tool for unpacking tar and zip
+    archives into the project. The tool rejects archive links and traversal
+    paths and limits extraction to 10,000 members and 100 MiB uncompressed by
+    default. Configure |g:basalt_extract_max_size| to change the byte limit.
+    BasaltEdit has two modes. Build mode is the normal editing mode and provides
+    the write tools allowed by the selected range or workspace. Plan mode is
+    read-only: the AI may inspect the project, but must deny requests to create
+    or modify files. The conversation header and prompt show the active mode.
+    Press <Tab> at the conversation prompt to switch between Plan and Build
+    modes before submitting the next request.
+    Press <Up> and <Down> at the prompt to browse previously submitted
+    requests. Moving past the newest request clears the prompt.
+    - Usage:
+>
+        :[range]BasaltEdit [prompt]
+<
+    - Example:
+>
+        # Range Mode
+        :%BasaltEdit "add doxygen comments to all functions"
+        # Workspace Mode (used AGENTS.md)
+        :BasaltEdit "start implementing the code"
+        # Interactive prompt; press <Tab> to switch modes
+        :BasaltEdit
+<
+     Note: It is recommended to track all source files in Git so that you can
+     undo changes made by the AI and avoid losing data if the AI goes wrong.
+
+TOOLS                                                       *vim-basalt-tools*
+    BasaltEdit supplies tools according to the active mode and edit scope.
+    Plan mode supplies only read-only tools. Build mode supplies write tools
+    appropriate to the scope, together with the applicable inspection and
+    validation tools. Tool calls are validated before they are applied.
+
+    The following tools are available in Plan mode. They are available for
+    both range and workspace sessions:
+
+    read_file       Read a UTF-8 project file, optionally by line range.
+    glob            Find project files using a wildcard pattern.
+    grep            Search project file contents with a regular expression.
+    list_files      List files below a project directory.
+    webfetch        Fetch content from an HTTP or HTTPS URL.
+    websearch       Search the web through the configured search provider.
+    git_status      Show the Git branch and working-tree status.
+    git_log         Show recent Git commits.
+    git_diff        Show current or staged Git changes.
+    todowrite       Replace the TODO list kept in the current Vim session. This
+                    does not create or modify project files and is available in
+                    Plan and Build modes.
+
+    The following buffer tools are available in Build mode for range sessions.
+    Their line numbers are relative to the selected range:
+
+    buf_insert_lines    Insert lines before a relative line number.
+    buf_delete_lines    Delete an exact range after checking expected text.
+    buf_replace_lines   Replace an exact range after checking expected text.
+
+    The following file tools are available in Build mode for workspace
+    sessions. Their paths are relative to the current working directory:
+
+    insert_lines        Insert lines into an existing project file.
+    delete_lines        Delete an exact file range after checking its text.
+    replace_lines       Replace an exact file range after checking its text.
+    chmod               Make an existing regular file executable.
+    create_file         Create a new UTF-8 text file.
+    create_folder       Create a new project folder.
+    delete_file         Delete an existing project file.
+    delete_folder       Delete an existing folder, optionally recursively.
+    extract             Extract a tar or zip archive into the project.
+
+    The following session and validation tools are available in Build mode.
+    todowrite is also available in Plan mode; the validation and execution
+    tools are not:
+
+    todowrite       Replace the current session TODO list.
+    vim-make        Run Vim's configured makeprg with validated target names.
+    vim-check       Run the configured language checker for a project file.
+    execute         Run an existing executable project or system tool. User
+                    confirmation or the configured bubblewrap sandbox applies.
+
+    The following Git tools are available in workspace Build mode when Git is
+    installed. They are not available in range Build mode or Plan mode:
+
+    git_init        Initialize a Git repository.
+    git_add         Stage project-relative paths.
+    git_rm          Remove paths from Git and the working tree.
+    git_restore     Restore paths from Git or the index.
+    git_commit      Create a Git commit.
+
+    BasaltExplain supplies read_file, glob, grep, list_files, webfetch, and
+    websearch only. BasaltQuickFix supplies the normal workspace Build tools,
+    but uses vim-check instead of vim-make for configured script-language
+    checkers. Range Build sessions do not receive filesystem or Git write
+    tools, and Plan sessions never receive any project write or execution tool.
+    Plan mode may use todowrite because it changes only the in-memory session
+    TODO list.
+
+                                                        *vim-basalt-websearch*
+WEB SEARCH PROVIDERS
+    BasaltEdit, BasaltExplain, and BasaltQuickFix provide the read-only
+    `websearch` and `webfetch` tools. `websearch` uses an OpenCode-compatible
+    MCP endpoint and supports two providers:
+
+    Exa:
+        Uses `https://mcp.exa.ai/mcp` and the `web_search_exa` MCP tool.
+        Set `EXA_API_KEY` in Vim's environment to authenticate requests. When
+        no provider is explicitly selected, Exa is preferred when this
+        variable is set.
+
+    Parallel:
+        Uses `https://search.parallel.ai/mcp` and the `web_search` MCP tool.
+        Set `PARALLEL_API_KEY` in Vim's environment to authenticate requests.
+        Parallel is the default fallback when Exa is not selected or its key
+        is not present.
+
+    Select a provider explicitly with an environment variable before starting
+    Vim:
+>
+        OPENCODE_WEBSEARCH_PROVIDER=exa vim
+        OPENCODE_WEBSEARCH_PROVIDER=parallel vim
+<
+    The provider can also be selected for the current shell:
+>
+        export EXA_API_KEY='...'
+        export OPENCODE_WEBSEARCH_PROVIDER=exa
+<
+    Provider quotas, billing, and rate limits are imposed by Exa or Parallel
+    and are not defined by vim-basalt. They can change with the provider
+    account and plan. vim-basalt does not maintain a separate websearch quota.
+    Each websearch request has a 25-second timeout. `numResults` defaults to 8
+    and controls the number requested from the provider; the provider may
+    apply its own maximum.
+
+    A single model response may contain multiple tool calls. Webfetch is
+    limited to 5 MiB per response and 120 seconds per request.
+
+                                                              *:BasaltExplain*
+:[range]BasaltExplain
+    - Description: Explains the selected code using the configured edit model.
+      The command is read-only: the AI receives only file inspection tools and
+      cannot modify buffers or files. Related project files may be inspected
+      when relevant. The explanation is written to the BasaltEdit chat buffer.
+
+    - Usage:
+>
+        :[range]BasaltExplain
+<
+
+                                                             *:BasaltQuickFix*
+:BasaltQuickFix
+    - Description: Builds the project with Vim's configured `makeprg`, inspects
+      compiler errors and warnings, and asks the AI to fix them. The command
+      repeats the build and fix cycle until the build succeeds.
+      It runs in workspace mode and may modify files below the current working
+      directory.
+
+    - Usage:
+>
+        :BasaltQuickFix
+<
+
+                                                               *vim-basalt-mk*
+SECURE BUILD HELPER
+    The plugin includes `scripts/mk`, a build script for Makefile projects and
+    out-of-source CMake projects. It uses a `bld` directory for out-of-source
+    builds, creating it when necessary, then runs CMake, make, and ninja inside
+    bubblewrap. Project files are read-only
+    to the build process; the build directory and CMake's install prefix are
+    writable so that build and install targets can complete.
+
+    It is recommended to use this helper for AI-driven builds, especially with
+    `:BasaltQuickFix`. Add this line to your Vim-Basalt config:
+>
+        let &makeprg = shellescape(g:basalt_plugin_dir .. '/scripts/mk')
+<
+    Bubblewrap must be installed and available as `bwrap`. The helper disables
+    network access and clears the inherited environment inside the sandbox.
+    Set `MK_BLDDIR` to select another build directory, `MK_INSTALL_PREFIX` to
+    select the installation directory, or use `mk cmake` to configure without
+    building.
+
+                                                           *:BasaltInitAgents*
+:BasaltInitAgents
+    - Description: Starts a workspace edit to create a AGENTS.md file.
+      Therefore it inspects all files in the current directory.
+      It will also create a local git repo and add a .gitignore file if it
+      does not exist yet.
+      The AGENTS.md file will be injected into the context of further
+      BasaltEdit calls.
+
+    - Usage:
+>
+        :BasaltInitAgents
+<
+
+==============================================================================
+5. Maps                                                      *vim-basalt-maps*
+
+                                                          *vim-basalt-i_<Tab>*
+Vim-basalt uses <Tab> to accept the current suggestion.  If you have an
+existing <Tab> map, that will be used as the fallback when no suggestion is
+displayed.
+
+<M-Right>               Inserts only the next line of the current suggestion.
+<Plug>(basalt-insert-line)
+
+<M-C-Right>             Inserts only the next word of the current suggestion.
+<Plug>(basalt-insert-word)
+
+Other Maps ~
+
+                                                         *vim-basalt-leader_r*
+<leader>r               Calls basalt#Review() to review the current selection.
+<Plug>(basalt-review)
+
+<C-]>                   Dismiss the current suggestion.
+<Plug>(basalt-dismiss)
+
+<leader>e               Starts editing the current selection, or the current line
+                        if there is no visual selection.
+<Plug>(basalt-edit)
+
+==============================================================================
+6. Configuration                                           *vim-basalt-config*
+
+You can configure vim-basalt using the following variables in your .vimrc:
+
+                                                            *g:basalt_enabled*
+g:basalt_enabled
+    - Description: When set to `1` (or 'v:true') enables vim-basalt
+      autocompletion for all buffers, by default.  But also see
+      `b:basalt_enabled`.  If set to any other value, vim-basalt
+      autocompletion will be disabled by default for all buffers.
+
+      Can be modified either directly, or via the `:Basalt enable`,
+      `:Basalt disable`, and `:Basalt toggle` commands.
+    - Default: 'v:true'
+    - Example:
+>
+        let g:basalt_enabled = 0
+<
+                                                            *b:basalt_enabled*
+b:basalt_enabled
+    - Description: Similar to `g:basalt_enabled`, but affects a single buffer.
+      When unset, `g:basalt_enabled` is used.
+
+      If you want to disable vim-basalt autocompletion by default, but enable
+      it for individual buffers, you can set `g:basalt_enabled` to 'v:false',
+      and use an 'autocmd' to set `b:basalt_enabled` to 'v:true' for
+      individual buffers.
+
+      Or vice versa, you can set `g:basalt_enabled` to 'v:true', and use an
+      'autocmd' to set `b:basalt_enabled` to 'v:false' for individual buffers.
+
+    - Default: unset
+    - Example:
+>
+        " Disable vim-basalt autocompletion for a specific filetype
+        augroup DisableBasaltAutoCompletionForPerl
+          autocmd!
+          autocmd FileType perl let b:basalt_enabled = v:false
+        augroup END
+
+        " Enable vim-basalt autocompletion only for a specific filetype
+        let g:basalt_enabled = v:false
+        augroup EnableBasaltAutoCompletionForPerl
+          autocmd!
+          autocmd FileType perl let b:basalt_enabled = v:true
+        augroup END
+<
+                                                        *g:basalt_config_file*
+g:basalt_config_file
+    - Description: File sourced when the plugin loads, before defaults are set.
+      `:Basalt setup` writes it. It overrides settings in your .vimrc.
+    - Default: '~/.vim/config/basalt.vim'
+                                                               *g:basalt_host*
+g:basalt_host
+    - Description: URL of the Basalt server, without `/v1`.
+    - Default: 'http://localhost:8080'
+    - Example:
+>
+        let g:basalt_host = 'http://your-server:8080'
+<
+                                                     *g:basalt_credentialname*
+g:basalt_credentialname
+    - Description: Entry in the UNIX password manager `pass` holding the API key,
+      if the server needs one. $BASALT_API_KEY takes precedence.
+    - Default: ''
+    - Example:
+>
+        let g:basalt_credentialname = 'api-tokens/basalt'
+<
+                                                            *g:basalt_timeout*
+g:basalt_timeout
+    - Description: Seconds to wait for the server to send something. A server that
+      unloads idle models needs time to load one again. BasaltEdit waits at
+      least 300 seconds.
+    - Default: 120
+                                                 *g:basalt_python_interpreter*
+g:basalt_python_interpreter
+    - Description: Python used to run the helper scripts.
+    - Default: 'python3', on Windows 'python'
+                                                              *g:basalt_model*
+g:basalt_model
+    - Description: Model for code completion. The server holds one model at a time
+      and swaps when asked for another, which is slow, so chat and edit use the
+      same model unless configured otherwise.
+    - Default: 'qwen4'
+    - Example:
+>
+        let g:basalt_model = 'gemma4-heretic'
+<
+                                                      *g:basalt_model_options*
+g:basalt_model_options
+    - Description: Request options for completion, sent to the server unchanged.
+      A larger `max_tokens` allows longer but slower completions.
+    - Default: {'temperature': 0, 'max_tokens': 128}
+                                                   *g:basalt_reasoning_effort*
+g:basalt_reasoning_effort
+    - Description: Reasoning effort for completion.
+    - Default: 'none'
+                                              *g:basalt_completion_candidates*
+g:basalt_completion_candidates
+    - Description: Number of alternative completions requested. Alternatives
+      can be cycled with `<M-Down>` and `<M-Up>`. Each one is a separate
+      request, so the time to the first suggestion grows with this number.
+      Duplicates are removed.
+    - Default: 1
+    - Example:
+>
+        let g:basalt_completion_candidates = 3
+<
+                                                      *g:basalt_context_lines*
+g:basalt_context_lines
+    - Description: Sets the number of context lines before and after the
+      cursor to be transmitted to the LLM for tab completion.
+    - Default: 60
+>
+        let g:basalt_context_lines = 10
+<
+                                                      *g:basalt_debounce_time*
+g:basalt_debounce_time
+    - Description: Sets the delay after the last keystroke before triggering
+      a new search. Using smaller values gives you faster reaction times, but
+      creates higher load on the system. Small values make sense only on fast
+      GPU based LLMs, where the LLM computation time is not much longer than
+      the debounce time.
+      By setting this to 0 you can disable the auto-trigger behavior and
+      define a mapping for `<Plug>(basalt-trigger-completion)` instead.
+    - Default: 300 ms
+    - Example:
+>
+        let g:basalt_debounce_time = 500
+<
+                                      *g:basalt_completion_allowlist_filetype*
+g:basalt_completion_allowlist_filetype
+    - Description: If non-empty, then completion will only be triggered for
+      buffers with these file types (See 'filetype').
+
+      You should set this, if you prefer completion to be disabled for any
+      file type, except the ones that you listed. You can still trigger
+      completion with the `<Plug>(basalt-trigger-completion)` mapping.
+
+      File type is checked first against this list, then checked against the
+      `g:basalt_completion_denylist_filetype`.  So if both match, completion
+      will be disabled for this buffer.
+
+    - Default: []
+    - Example:
+>
+        let g:basalt_completion_allowlist_filetype = ['cpp', 'haskell']
+<
+                                       *g:basalt_completion_denylist_filetype*
+g:basalt_completion_denylist_filetype
+    - Description: If non-empty, then completion will not be triggered for
+      buffers with these file types (See 'filetype').
+
+      This only affects the automatic completion suggestion, triggered by
+      `g:basalt_debounce_time`. You can always trigger completion manually
+      with the `<Plug>(basalt-trigger-completion)` mapping.
+
+      It probably makes sense to disable completion, for example, in the
+      fuzzyfinder plugin window.  But depending on the other plugins you have
+      available, you may want to add other filetypes as well.
+
+      This list is checked after `g:basalt_completion_allowlist_filetype`.  So
+      if both match, completion will be disabled for this buffer.
+
+    - Default: []
+    - Example:
+>
+        let g:basalt_completion_denylist_filetype = ['fuf']
+<
+                                                         *g:basalt_chat_model*
+g:basalt_chat_model
+    - Description: Model for chats and reviews.
+    - Default: the value of |g:basalt_model|
+                                                  *g:basalt_chat_systemprompt*
+g:basalt_chat_systemprompt
+    - Description: Allows overriding the system prompt of the chat model. If
+      not specified the models default system prompt will be used.
+    - Default: ''
+    - Example:
+>
+        let g:basalt_chat_systemprompt = 'You are a coding assistant. Output
+        only code, no explanations.'
+<
+                                                       *g:basalt_chat_options*
+g:basalt_chat_options
+    - Description: Request options for chats, sent to the server unchanged.
+    - Default: {'temperature': 0.2, 'top_p': 0.95}
+                                              *g:basalt_chat_reasoning_effort*
+g:basalt_chat_reasoning_effort
+    - Description: Reasoning effort for chats, such as 'none', 'low' or 'high'.
+      Models differ in what they support. Empty means the model's default. With
+      'none' the model does not think and |BasaltThinking| is not used.
+
+      Thinking is shown between #StartThinking and #EndThinking lines, in a
+      closed fold. Open it with `zo` and close it with `zc`.
+    - Default: ''
+    - Example:
+>
+        let g:basalt_chat_reasoning_effort = 'none'
+<
+                                                         *g:basalt_edit_model*
+g:basalt_edit_model
+    - Description: Model for BasaltEdit, BasaltExplain and BasaltQuickFix. It must
+      support tool calls.
+    - Default: the value of |g:basalt_model|
+                                                       *g:basalt_edit_options*
+g:basalt_edit_options
+    - Description: Request options for edits, sent to the server unchanged.
+    - Default: {'temperature': 0, 'top_p': 0.95, 'max_tokens': 16384}
+                                              *g:basalt_edit_reasoning_effort*
+g:basalt_edit_reasoning_effort
+    - Description: Reasoning effort for edits. Empty means the model's default.
+    - Default: ''
+                                                 *g:basalt_use_agents_md_file*
+g:basalt_use_agents_md_file
+    - Description: Controls whether BasaltEdit loads `AGENTS.md` files from
+      the working directory and its parent directories into the model context.
+    - Default: 'v:true'
+    - Example:
+>
+        let g:basalt_use_agents_md_file = v:false
+<
+
+                                                 *g:basalt_use_claude_md_file*
+g:basalt_use_claude_md_file
+    - Description: Controls whether BasaltEdit loads `CLAUDE.md` files from
+      the working directory and its parent directories into the model context.
+    - Default: 'v:true'
+    - Example:
+>
+        let g:basalt_use_claude_md_file = v:false
+<
+
+                                                  *g:basalt_quickfix_checkers*
+g:basalt_quickfix_checkers
+    - Description: Configures checker commands used by `:BasaltQuickFix` for
+      non-compiled filetypes. Each entry contains a command list and optional
+      errorformat. For example:
+>
+        let g:basalt_quickfix_checkers = {
+                \ 'python': {
+                \     'command': ['ruff', 'check', '.'],
+                \     'errorformat': '%f:%l:%c: %m'
+                \ }
+                \ }
+<
+    - Default: Python uses `ruff check {path}`.
+
+                                                      *g:basalt_stop_on_error*
+g:basalt_stop_on_error
+    - Description: Stops the BasaltEdit cycle immediately after a tool error
+      instead of sending the error back to the model for another attempt. This
+      is useful for investigating whether a failed tool call came from the LLM
+      or from vim-basalt.
+    - Default: 'v:false'
+    - Example:
+>
+        let g:basalt_stop_on_error = v:true
+<
+
+                                                   *g:basalt_show_llm_request*
+g:basalt_show_llm_request
+    - Description: Shows the complete request sent to the LLM in a folded
+      diagnostic. Messages, tools, and request options have separate nested
+      folds. This is intended for debugging prompts and should not be used
+      in production. Chat buffer can get large and slow this way.
+    - Default: 'v:false'
+    - Example:
+>
+        let g:basalt_show_llm_request = v:true
+<
+
+                                                *g:basalt_edit_max_operations*
+g:basalt_edit_max_operations
+    - Description: Sets the maximum number of model tool calls allowed in one
+      `:BasaltEdit`, `:BasaltExplain`, or `:BasaltQuickFix` request.
+    - Default: 64
+    - Example:
+>
+        let g:basalt_edit_max_operations = 128
+<
+
+                                                   *g:basalt_extract_max_size*
+g:basalt_extract_max_size
+    - Description: Maximum total uncompressed size allowed when the workspace
+      `extract` tool unpacks an archive. This limit is independent of the
+      archive's compressed size. Increase it only for archives you trust.
+    - Default: 104857600 (100 MiB)
+    - Example:
+>
+        let g:basalt_extract_max_size = 512 * 1024 * 1024
+<
+
+                                                      *g:basalt_bwrap_enabled*
+g:basalt_bwrap_enabled
+    - Description: Runs `execute` and `vim-check` inside a bubblewrap sandbox.
+      The default enables it when bubblewrap is available on Unix systems.
+      For sandboxed `vim-make` builds, configure Vim's `makeprg` to use the
+      |vim-basalt-mk| Secure Build Helper.
+    - Default: 'has('unix') && executable('bwrap')'
+
+                                                      *g:basalt_bwrap_command*
+g:basalt_bwrap_command
+    - Description: Path or executable name of the bubblewrap command.
+    - Default: 'bwrap'
+
+                                                      *g:basalt_bwrap_network*
+g:basalt_bwrap_network
+    - Description: Allows network access for sandboxed tools. Network access
+      is disabled by default.
+    - Default: 'v:false'
+
+                                                      *g:basalt_bwrap_confirm*
+g:basalt_bwrap_confirm
+    - Description: Prompts before launching sandboxed `execute` and
+      `vim-check` commands. `vim-make` is not prompted.
+    - Default: 'v:true'
+
+                                  *g:basalt_bwrap_execute_allow_project_write*
+g:basalt_bwrap_execute_allow_project_write
+    - Description: Allows sandboxed `execute` commands to write anywhere below
+      the current project directory. It is disabled by default; `vim-check`
+      remains read-only.
+    - Default: 'v:false'
+
+                                                            *g:basalt_no_maps*
+g:basalt_no_maps
+    - Description: Disables all default mappings except for `<tab>` which has
+      a built-in fallback mechanism. This can be useful to avoid conflicts
+      with other plugins and to define your own mappings for vim-basalt.
+    - Default: 0
+    - Example:
+>
+        let g:basalt_no_maps = 1
+<
+                                                         *g:basalt_no_tab_map*
+g:basalt_no_tab_map
+    - Description: If this variable is defined, the default <tab> mapping
+      will not be created.
+    - Default: undefined
+    - Example:
+>
+        let g:basalt_no_tab_map = v:true
+        inoremap ,a <Plug>(basalt-tab-completion)
+        inoremap ,w <Plug>(basalt-insert-word)
+        inoremap ,l <Plug>(basalt-insert-line)
+<
+                                                   *g:basalt_split_vertically*
+g:basalt_split_vertically
+    - Description: When this variable is defined and set to 1 the BasaltChat
+      command will create a vertical split, otherwise a horizontal split is
+      used.
+    - Default: 1
+>
+        " prefer horizontal split
+        let g:basalt_split_vertically = 0
+<
+                                                              *BasaltThinking*
+BasaltThinking
+    - Highlight group for thinking in the chat window:
+>
+        highlight BasaltThinking gui=italic ctermfg=DarkGray
+<
+==============================================================================
+7. Troubleshooting                                *vim-basalt-troubleshooting*
+
+No suggestions ~
+    `:Basalt status` shows whether the server can be reached. Errors are shown
+    once, until they change, and kept in `:messages`.
+
+The first suggestion is slow ~
+    The server unloads idle models. "Basalt is loading ..." is shown while it
+    loads one. Requests also queue behind those of other clients.
+
+You can enable logging by specifying the following variables.
+
+                                                              *g:basalt_debug*
+g:basalt_debug
+    - Description: Sets the debug level of the logging infrastructure.
+    - Levels: 0 (Off), 1 (Errors), 2 (Warnings), 3 (Info), 4 (Debug)
+      Higher levels also include all lower levels.
+    - Default: 0 (Off)
+    - Example:
+>
+        let g:basalt_debug = 4
+<
+                                                            *g:basalt_logfile*
+g:basalt_logfile
+    - Description: Configure the path of the log file.
+    - Default: A random file in your temp directory will be created using
+      tempname(). This can result in a path like '/tmp/vBu3NCc/5-basalt.log'
+    - Example:
+>
+        let g:basalt_logfile = '/path/to/vim-basalt.log'
+<
+                                                     *g:basalt_review_logfile*
+g:basalt_review_logfile
+    - Description: Configure the path for logging chat conversations.
+      This only will be logged on _Debug_ level (4).
+    - Default: A random file in your temp directory will be created using
+      tempname(). This can result in a path like '/tmp/vBu3NCc/5-basalt-review.log'
+    - Example:
+>
+        let g:basalt_review_logfile = '/path/to/vim-basalt-review.log'
+
+<
+The Python scripts log at the same level to complete.log, chat.log and edit.log
+in the directory vim-basalt-<uid> in the system's temp directory.
+
+==============================================================================
+8. License                                                *vim-basalt-license*
+
+vim-basalt is open-source software licensed under the GPLv3 License. For more
+information, see the LICENSE file in the repository.
+
+==============================================================================
+vim:tw=78:et:ft=help:norl:

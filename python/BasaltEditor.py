@@ -1,0 +1,1902 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-CopyrightText: 2024 Gerhard Gappmeier <gappy1502@gmx.net>
+"""Tool-driven code editing for vim-basalt.
+
+The worker operates exclusively on a Python snapshot.  Vim is touched only by
+the polling callback in the main thread after all requested operations have
+been validated.
+"""
+
+import json
+import glob as glob_module
+import html
+from html.parser import HTMLParser
+import ntpath
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import threading
+import uuid
+import zipfile
+
+import basalt_api
+
+try:
+    import requests  # only for the webfetch and websearch tools
+except ImportError:
+    requests = None
+
+
+DEFAULT_OPTIONS = {"temperature": 0, "top_p": 0.95, "max_tokens": 16384}
+MAX_TOOL_CALLS = 64
+
+BUFFER_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "buf_insert_lines",
+            "description": "Insert one or more lines before a 1-based line number relative to the editable buffer range. Use range length+1 to append.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "line": {"type": "integer", "minimum": 1},
+                    "content": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["line", "content"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "buf_delete_lines",
+            "description": "Delete an exact inclusive range of lines from the editable buffer range. Line numbers are relative to that range and expected text must match exactly.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                    "expected": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["start_line", "end_line", "expected"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "buf_replace_lines",
+            "description": "Replace an exact inclusive range of lines in the editable buffer range. Line numbers are relative to that range.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                    "expected": {"type": "array", "items": {"type": "string"}},
+                    "replacement": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["start_line", "end_line", "expected", "replacement"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+TODO_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "todowrite",
+            "description": "Replace the current session TODO list. Use this to track and update tasks while working.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"]},
+                                "priority": {"type": "string", "enum": ["high", "medium", "low"]},
+                                "id": {"type": "string"},
+                            },
+                            "required": ["content", "status", "priority", "id"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["todos"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+FILE_LINE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "insert_lines",
+            "description": "Insert one or more lines into a project file before an absolute 1-based line number. Use line number length+1 to append.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path below the current directory."},
+                    "line": {"type": "integer", "minimum": 1},
+                    "content": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["path", "line", "content"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_lines",
+            "description": "Delete an exact inclusive range of lines from a project file using absolute 1-based line numbers. The expected text must match exactly.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path below the current directory."},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                    "expected": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["path", "start_line", "end_line", "expected"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "replace_lines",
+            "description": "Replace an exact inclusive range of lines in a project file using absolute 1-based line numbers.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path below the current directory."},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                    "expected": {"type": "array", "items": {"type": "string"}},
+                    "replacement": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["path", "start_line", "end_line", "expected", "replacement"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+FILE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "chmod",
+            "description": "Make an existing regular file below the current directory executable without changing its read/write permissions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path below the current directory."},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_file",
+            "description": "Create a new UTF-8 text file below the current directory. The relative path must not already exist.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path below the current directory."},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_folder",
+            "description": "Create a new folder below the current directory. The relative path must not already exist.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path below the current directory."},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Delete an existing file below the current directory. Never use this for folders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path below the current directory."},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_folder",
+            "description": "Delete an existing folder below the current directory. Set recursive only when all contents should be removed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path below the current directory."},
+                    "recursive": {"type": "boolean"},
+                },
+                "required": ["path", "recursive"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+EXTRACT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "extract",
+            "description": "Extract a tar or zip archive into a project-relative directory. Archive links and paths outside the destination are rejected.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "archive": {"type": "string", "description": "Relative path to an existing tar or zip archive."},
+                    "destination": {"type": "string", "description": "Relative destination directory below the current directory. Defaults to '.'."},
+                },
+                "required": ["archive"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+INSPECTION_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a UTF-8 text file below the current directory. Use this to inspect existing project files before editing them.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative file path below the current directory."},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob",
+            "description": "Search for filenames in a directory using wildcards. Use ** in the pattern for recursive searches.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Wildcard filename pattern, for example '*.c'."},
+                    "path": {"type": "string", "description": "Relative directory below the current directory."},
+                },
+                "required": ["pattern", "path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep",
+            "description": "Search file contents using a regular expression. Path may be a file or directory; directory recursion is controlled by recursive.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Python regular expression to search for."},
+                    "path": {"type": "string", "description": "Relative file or directory below the current directory."},
+                    "recursive": {"type": "boolean", "default": False},
+                },
+                "required": ["pattern", "path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List files below a directory. Use recursive=true to include files in nested directories.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative directory below the current directory, or '.'."},
+                    "recursive": {"type": "boolean"},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+WEB_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "webfetch",
+            "description": "Fetch content from an HTTP or HTTPS URL. Defaults to markdown output.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The URL to fetch content from."},
+                    "format": {"type": "string", "enum": ["text", "markdown", "html"], "default": "markdown"},
+                    "timeout": {"type": "number", "minimum": 0, "maximum": 120, "description": "Optional timeout in seconds."},
+                },
+                "required": ["url"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "websearch",
+            "description": "Search the web using the configured OpenCode-compatible search provider.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Websearch query."},
+                    "numResults": {"type": "number", "description": "Number of search results to return (default: 8)."},
+                    "livecrawl": {"type": "string", "enum": ["fallback", "preferred"]},
+                    "type": {"type": "string", "enum": ["auto", "fast", "deep"]},
+                    "contextMaxCharacters": {"type": "number", "description": "Maximum characters in the LLM context (default: 10000)."},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+MAKE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "vim-make",
+            "description": "Builds the project using Vim's configured makeprg and inspect its compiler errors and warnings. Optional arguments are whitespace-separated make target names only. Use it after changing code and before finishing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "arguments": {"type": "string", "description": "Optional whitespace-separated make target names, for example 'all', 'clean', or 'distclean'. Shell commands and options are not allowed."},
+                },
+                "required": ["arguments"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+CHECK_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "vim-check",
+            "description": "Run the configured language checker and inspect its diagnostics. Use after changing script-language files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Optional project-relative file path. If omitted, check the current buffer file."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+EXECUTE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "execute",
+            "description": "Execute an existing executable file below the current directory for testing. User confirmation is required before execution. Timeout values are in seconds. NEVER invoke system tools!",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path to an executable file below the current directory."},
+                    "arguments": {"type": "array", "items": {"type": "string"}, "description": "Arguments passed to the executable without a shell."},
+                    "cwd": {"type": "string", "description": "Optional project-relative working directory for the executable. Defaults to Vim's current working directory."},
+                    "timeout": {"type": "number", "minimum": 0, "default": 30, "description": "Seconds before sending SIGTERM."},
+                    "kill_timeout": {"type": "number", "minimum": 0, "default": 3, "description": "Seconds after SIGTERM before sending SIGKILL."},
+                },
+                "required": ["path", "arguments"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+GIT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "git_init",
+            "description": "Initialize a Git repository in the current project directory.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_add",
+            "description": "Stage the specified project-relative paths with Git.",
+            "parameters": {
+                "type": "object",
+                "properties": {"paths": {"type": "array", "items": {"type": "string"}}},
+                "required": ["paths"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_rm",
+            "description": "Remove the specified project-relative paths from Git and the working tree.",
+            "parameters": {
+                "type": "object",
+                "properties": {"paths": {"type": "array", "items": {"type": "string"}}},
+                "required": ["paths"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_restore",
+            "description": "Restore specified project-relative paths from Git. This discards working-tree changes unless staged=true, which restores the index.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "staged": {"type": "boolean"},
+                },
+                "required": ["paths"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_commit",
+            "description": "Create a Git commit with the supplied commit message.",
+            "parameters": {
+                "type": "object",
+                "properties": {"message": {"type": "string"}},
+                "required": ["message"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_status",
+            "description": "Show the current Git branch and working-tree status.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_log",
+            "description": "Show recent Git commits from the current project.",
+            "parameters": {
+                "type": "object",
+                "properties": {"max_count": {"type": "integer", "minimum": 1, "maximum": 100}},
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "git_diff",
+            "description": "Show Git changes in the current project. Set staged=true to show staged changes.",
+            "parameters": {
+                "type": "object",
+                "properties": {"staged": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+FILE_TOOLS = FILE_LINE_TOOLS + FILE_TOOLS
+AVAILABLE_GIT_TOOLS = GIT_TOOLS if shutil.which("git") else []
+TOOLS = BUFFER_TOOLS + TODO_TOOLS + FILE_TOOLS + EXTRACT_TOOLS + INSPECTION_TOOLS + WEB_TOOLS + MAKE_TOOLS + CHECK_TOOLS + EXECUTE_TOOLS + AVAILABLE_GIT_TOOLS
+TODO_TOOL_NAMES = {tool["function"]["name"] for tool in TODO_TOOLS}
+BUFFER_TOOL_NAMES = {tool["function"]["name"] for tool in BUFFER_TOOLS}
+FILE_LINE_TOOL_NAMES = {tool["function"]["name"] for tool in FILE_LINE_TOOLS}
+FILE_TOOL_NAMES = {tool["function"]["name"] for tool in FILE_TOOLS}
+EXTRACT_TOOL_NAMES = {tool["function"]["name"] for tool in EXTRACT_TOOLS}
+INSPECTION_TOOL_NAMES = {tool["function"]["name"] for tool in INSPECTION_TOOLS}
+WEB_TOOL_NAMES = {tool["function"]["name"] for tool in WEB_TOOLS}
+MAKE_TOOL_NAMES = {tool["function"]["name"] for tool in MAKE_TOOLS}
+CHECK_TOOL_NAMES = {tool["function"]["name"] for tool in CHECK_TOOLS}
+EXECUTE_TOOL_NAMES = {tool["function"]["name"] for tool in EXECUTE_TOOLS}
+GIT_TOOL_NAMES = {tool["function"]["name"] for tool in AVAILABLE_GIT_TOOLS}
+GIT_READ_TOOL_NAMES = {"git_status", "git_log", "git_diff"}
+READ_ONLY_TOOL_NAMES = INSPECTION_TOOL_NAMES | WEB_TOOL_NAMES | GIT_READ_TOOL_NAMES
+PLAN_TOOL_NAMES = READ_ONLY_TOOL_NAMES | TODO_TOOL_NAMES
+RANGE_TOOLS = BUFFER_TOOLS + TODO_TOOLS + INSPECTION_TOOLS + WEB_TOOLS + MAKE_TOOLS + EXECUTE_TOOLS
+RANGE_TOOLS += [tool for tool in AVAILABLE_GIT_TOOLS if tool["function"]["name"] in GIT_READ_TOOL_NAMES]
+WORKSPACE_TOOLS = FILE_TOOLS + TODO_TOOLS + EXTRACT_TOOLS + INSPECTION_TOOLS + WEB_TOOLS + MAKE_TOOLS + CHECK_TOOLS + EXECUTE_TOOLS + AVAILABLE_GIT_TOOLS
+
+log = None
+g_thread_lock = threading.Lock()
+g_editing_thread = None
+g_result = None
+g_operations = []
+g_errormsg = ""
+g_progress_events = []
+g_messages = []
+g_make_condition = threading.Condition()
+g_make_results = {}
+g_cancel_event = threading.Event()
+
+
+class EditCancelled(Exception):
+    """Raised when the active Vim-Basalt edit is interrupted."""
+
+
+def _check_cancelled():
+    if g_cancel_event.is_set():
+        raise EditCancelled("edit cancelled by user")
+
+
+def cancel_edit():
+    g_cancel_event.set()
+    with g_make_condition:
+        g_make_condition.notify_all()
+
+
+def SetLogLevel(level):
+    global log
+    log = basalt_api.get_logger("edit", level)
+
+
+def _progress(text, **details):
+    with g_thread_lock:
+        event = {"text": text}
+        event.update(details)
+        g_progress_events.append(event)
+
+def _info(text, **details):
+    with g_thread_lock:
+        event = {"text": text}
+        event.update(details)
+        g_progress_events.append(event)
+
+def submit_make_result(request_id, result):
+    """Deliver a main-thread Vim :make result to the waiting worker."""
+    with g_make_condition:
+        if request_id in g_make_results:
+            g_make_results[request_id] = result
+            g_make_condition.notify_all()
+
+
+def _request_todo(arguments):
+    if not isinstance(arguments, dict) or not isinstance(arguments.get("todos"), list):
+        raise ValueError("todowrite requires a todos list")
+    request_id = str(uuid.uuid4())
+    with g_make_condition:
+        g_make_results[request_id] = None
+    _progress("Updating TODO list", type="todo_request", request_id=request_id, arguments=arguments)
+    with g_make_condition:
+        while g_make_results[request_id] is None:
+            if g_cancel_event.is_set():
+                g_make_results.pop(request_id, None)
+                raise EditCancelled("edit cancelled by user")
+            g_make_condition.wait(0.2)
+        return g_make_results.pop(request_id)
+
+
+def _request_make(arguments):
+    if not isinstance(arguments, dict):
+        error = "make tool requires make target arguments"
+        _progress(f"Tool error: {error}", tool="make")
+        return {"ok": False, "message": error, "error": error, "diagnostics": []}
+    requested = arguments.get("arguments", "")
+    if requested in (None, ""):
+        requested = ""
+    if not isinstance(requested, str):
+        error = "make targets must be provided as a string"
+        _progress(f"Tool error: {error}", tool="make")
+        return {"ok": False, "message": error, "error": error, "diagnostics": []}
+    targets = requested.split()
+    if any(not re.fullmatch(r"[A-Za-z0-9_./:+-]+", target) or target.startswith("-") for target in targets):
+        error = "make tool accepts only make target names; shell commands and options are not allowed"
+        _progress(f"Tool error: {error}", tool="make")
+        return {"ok": False, "message": error, "error": error, "diagnostics": []}
+    request_id = str(uuid.uuid4())
+    with g_make_condition:
+        g_make_results[request_id] = None
+    _progress("Running configured makeprg", type="make_request", request_id=request_id, arguments={"arguments": " ".join(targets)})
+    with g_make_condition:
+        while g_make_results[request_id] is None:
+            if g_cancel_event.is_set():
+                g_make_results.pop(request_id, None)
+                raise EditCancelled("edit cancelled by user")
+            g_make_condition.wait(0.2)
+        return g_make_results.pop(request_id)
+
+
+def _request_check(arguments):
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValueError("vim-check requires an argument object")
+    path = arguments.get("path")
+    if path is not None and (not isinstance(path, str) or not path or "\x00" in path):
+        raise ValueError("vim-check path must be a non-empty string")
+    if isinstance(path, str) and (os.path.isabs(path) or ntpath.isabs(path) or any(part == ".." for part in path.replace("\\", "/").split("/"))):
+        raise ValueError("vim-check path must remain below the current directory")
+    arguments = {"path": path} if path is not None else {}
+    request_id = str(uuid.uuid4())
+    with g_make_condition:
+        g_make_results[request_id] = None
+    _progress("Running configured checker", type="check_request", request_id=request_id, arguments=arguments)
+    with g_make_condition:
+        while g_make_results[request_id] is None:
+            if g_cancel_event.is_set():
+                g_make_results.pop(request_id, None)
+                raise EditCancelled("edit cancelled by user")
+            g_make_condition.wait(0.2)
+        return g_make_results.pop(request_id)
+
+
+def _request_execute(arguments, cwd=None, allow_system_tools=False):
+    if not isinstance(arguments, dict):
+        error = "execute tool requires a path and argument list"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    path = arguments.get("path")
+    requested_arguments = arguments.get("arguments")
+    if not isinstance(path, str) or not path or "\x00" in path:
+        error = "execute path must be a non-empty string"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    if any(part == ".." for part in path.replace("\\", "/").split("/")):
+        error = "execute path must be relative and remain below the current directory"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    if (os.path.isabs(path) or ntpath.isabs(path)) and not allow_system_tools:
+        error = "execute path must be relative and remain below the current directory"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    execute_cwd = arguments.get("cwd")
+    if execute_cwd is not None and (not isinstance(execute_cwd, str) or not execute_cwd or "\x00" in execute_cwd):
+        error = "execute cwd must be a non-empty string"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    if execute_cwd is not None and (os.path.isabs(execute_cwd) or ntpath.isabs(execute_cwd) or any(part == ".." for part in execute_cwd.replace("\\", "/").split("/"))):
+        error = "execute cwd must be project-relative and remain below the current directory"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    if not isinstance(requested_arguments, list) or not all(isinstance(item, str) and "\x00" not in item for item in requested_arguments):
+        error = "execute arguments must be a list of strings"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    timeout = arguments.get("timeout", 30)
+    kill_timeout = arguments.get("kill_timeout", 3)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
+        error = "execute timeout must be a non-negative number of seconds"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    if isinstance(kill_timeout, bool) or not isinstance(kill_timeout, (int, float)) or kill_timeout < 0:
+        error = "execute kill_timeout must be a non-negative number of seconds"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    if cwd is None:
+        error = "execute requires a current directory"
+        _progress(f"Tool error: {error}", tool="execute")
+        return {"ok": False, "message": error, "error": error}
+    local_path = os.path.normpath(path if os.path.isabs(path) else os.path.join(cwd, path))
+    local_cwd = os.path.normpath(cwd)
+    is_local_executable = (
+        not os.path.isabs(path)
+        and os.path.commonpath([local_path, local_cwd]) == local_cwd
+        and os.path.isfile(local_path)
+        and os.access(local_path, os.X_OK)
+        and not os.path.islink(local_path)
+    )
+    if not is_local_executable:
+        if not allow_system_tools:
+            return {"ok": False, "message": f"execute denied: {path} is not an executable below the current directory", "denied": path, "output": ""}
+        resolved = os.path.realpath(path) if os.path.isabs(path) else shutil.which(path)
+        allowed_roots = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/")
+        if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
+            return {"ok": False, "message": f"execute denied: system tool not found: {path}", "denied": path, "output": ""}
+        resolved = os.path.realpath(resolved)
+        if not resolved.startswith(allowed_roots):
+            return {"ok": False, "message": f"execute denied: system tool is outside the sandbox system paths: {path}", "denied": path, "output": ""}
+        path = resolved
+        local_path = resolved
+    arguments = dict(arguments)
+    arguments["timeout"] = timeout
+    arguments["kill_timeout"] = kill_timeout
+    request_id = str(uuid.uuid4())
+    with g_make_condition:
+        g_make_results[request_id] = None
+    _progress("Waiting for execution confirmation", type="execute_request", request_id=request_id, arguments=arguments)
+    with g_make_condition:
+        while g_make_results[request_id] is None:
+            g_make_condition.wait()
+        return g_make_results.pop(request_id)
+
+
+def _run_git_tool(cwd, name, arguments):
+    if not isinstance(arguments, dict):
+        raise ValueError(f"{name} requires an argument object")
+
+    command = ["git"]
+    if name == "git_init":
+        command += ["init", "."]
+    elif name in ("git_add", "git_rm", "git_restore"):
+        paths = arguments.get("paths")
+        if not isinstance(paths, list) or not paths:
+            raise ValueError(f"{name} requires a non-empty list of paths")
+        for path in paths:
+            if not isinstance(path, str) or not path or "\x00" in path:
+                raise ValueError(f"{name} paths must be non-empty strings")
+            if os.path.isabs(path) or ntpath.isabs(path) or any(part == ".." for part in path.replace("\\", "/").split("/")):
+                raise ValueError(f"{name} paths must stay below the current directory")
+        if name == "git_add":
+            command += ["add", "--"] + paths
+        elif name == "git_rm":
+            command += ["rm", "--"] + paths
+        else:
+            staged = arguments.get("staged", False)
+            if not isinstance(staged, bool):
+                raise ValueError("git_restore staged must be boolean")
+            command += ["restore"]
+            if staged:
+                command.append("--staged")
+            command += ["--"] + paths
+    elif name == "git_commit":
+        message = arguments.get("message")
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("git_commit requires a non-empty commit message")
+        command += ["commit", "-m", message]
+    elif name == "git_status":
+        command += ["status", "--short", "--branch"]
+    elif name == "git_log":
+        max_count = arguments.get("max_count", 10)
+        if isinstance(max_count, bool) or not isinstance(max_count, int) or not 1 <= max_count <= 100:
+            raise ValueError("git_log max_count must be an integer from 1 to 100")
+        command += ["log", "--oneline", f"--max-count={max_count}"]
+    elif name == "git_diff":
+        staged = arguments.get("staged", False)
+        if not isinstance(staged, bool):
+            raise ValueError("git_diff staged must be boolean")
+        command += ["diff"]
+        if staged:
+            command.append("--cached")
+    else:
+        raise ValueError(f"unknown Git tool: {name}")
+
+    completed = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=120, check=False)
+    output = "\n".join(part for part in (completed.stdout.rstrip(), completed.stderr.rstrip()) if part)
+    return {
+        "ok": completed.returncode == 0,
+        "message": f"{name} completed" if completed.returncode == 0 else f"{name} failed",
+        "output": output,
+        "exit_code": completed.returncode,
+    }
+
+
+def _check_range(document, start_line, end_line, expected):
+    if start_line < 1 or end_line < start_line or end_line > len(document):
+        raise ValueError("line range is outside the editable snapshot")
+    actual = document[start_line - 1:end_line]
+    if actual != expected:
+        raise ValueError("expected text does not match the editable snapshot")
+
+
+def _normalize_expected(document, start_line, end_line, expected):
+    """Allow omitted trailing blank lines without relaxing content checks."""
+    if start_line < 1 or end_line < start_line or end_line > len(document):
+        raise ValueError("line range is outside the editable snapshot")
+
+    actual = document[start_line - 1:end_line]
+    if len(expected) < len(actual):
+        missing = actual[len(expected):]
+        if expected == actual[:len(expected)] and all(line == "" for line in missing):
+            return expected + missing
+    elif len(expected) > len(actual):
+        extra = expected[len(actual):]
+        if expected[:len(actual)] == actual and all(line == "" for line in extra):
+            return expected[:len(actual)]
+    return expected
+
+
+def _safe_path(cwd, value, allow_root=False):
+    """Resolve a workspace-relative path without allowing traversal or links out."""
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("path must be a non-empty string")
+    if os.path.isabs(value) or ntpath.isabs(value):
+        raise ValueError("absolute paths are not allowed")
+    if any(part == ".." for part in value.replace("\\", "/").split("/")):
+        raise ValueError("parent-directory components are not allowed")
+
+    root = os.path.realpath(cwd)
+    candidate = os.path.realpath(os.path.join(root, value))
+    try:
+        inside = os.path.commonpath([root, candidate]) == root
+    except ValueError:
+        inside = False
+    if not inside or (candidate == root and not allow_root):
+        raise ValueError("path must stay below the current directory")
+    return candidate
+
+
+def _read_file(cwd, arguments):
+    path = _safe_path(cwd, arguments.get("path"))
+    if not os.path.isfile(path) or os.path.islink(path):
+        raise ValueError("path is not a regular file")
+    if os.path.getsize(path) > 1024 * 1024:
+        raise ValueError("file is larger than the 1 MiB inspection limit")
+    with open(path, "r", encoding="utf-8") as handle:
+        lines = handle.readlines()
+    start = arguments.get("start_line", 1)
+    end = arguments.get("end_line", max(len(lines), 1))
+    if not isinstance(start, int) or not isinstance(end, int) or start < 1 or end < start:
+        raise ValueError("invalid line range")
+    content = "".join(lines[start - 1:end])
+    return {"ok": True, "message": f"read {arguments['path']} lines {start}-{min(end, len(lines))}", "content": content}
+
+
+def _inspection_files(root, recursive):
+    if os.path.isfile(root):
+        yield root
+        return
+
+    directories = [root]
+    while directories:
+        directory = directories.pop()
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_file(follow_symlinks=False):
+                yield entry.path
+            elif recursive and entry.is_dir(follow_symlinks=False):
+                directories.append(entry.path)
+
+
+def _glob_files(cwd, arguments):
+    root = _safe_path(cwd, arguments.get("path"), allow_root=True)
+    if os.path.islink(root) or not os.path.isdir(root):
+        raise ValueError("glob path is not a regular directory")
+    pattern = arguments.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("glob pattern must be a non-empty string")
+    if os.path.isabs(pattern) or ntpath.isabs(pattern) or any(part == ".." for part in pattern.replace("\\", "/").split("/")):
+        raise ValueError("glob pattern must remain below the search directory")
+
+    matches = []
+    for path in glob_module.iglob(os.path.join(root, pattern), recursive=True):
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        matches.append(os.path.relpath(path, cwd))
+        if len(matches) >= 1000:
+            return {"ok": True, "message": "glob reached the 1000 match limit", "content": "\n".join(matches)}
+    content = "\n".join(matches) if matches else "No matches found."
+    return {"ok": True, "message": f"found {len(matches)} match(es)", "content": content}
+
+
+def _grep_files(cwd, arguments):
+    root = _safe_path(cwd, arguments.get("path"), allow_root=True)
+    if os.path.islink(root) or not (os.path.isfile(root) or os.path.isdir(root)):
+        raise ValueError("grep path is not a regular file or directory")
+    try:
+        pattern = re.compile(arguments.get("pattern", ""))
+    except re.error as error:
+        raise ValueError(f"invalid regular expression: {error}") from error
+    recursive = arguments.get("recursive", False)
+    if not isinstance(recursive, bool):
+        raise ValueError("grep recursive must be boolean")
+
+    matches = []
+    for path in _inspection_files(root, recursive):
+        if os.path.getsize(path) > 1024 * 1024:
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for line_number, line in enumerate(handle, 1):
+                    if pattern.search(line):
+                        relative = os.path.relpath(path, cwd)
+                        matches.append(f"{relative}:{line_number}:{line.rstrip()}")
+                        if len(matches) >= 100:
+                            return {"ok": True, "message": "grep reached the 100 match limit", "content": "\n".join(matches)}
+        except (UnicodeDecodeError, OSError):
+            continue
+    content = "\n".join(matches) if matches else "No matches found."
+    return {"ok": True, "message": f"found {len(matches)} match(es)", "content": content}
+
+
+def _list_files(cwd, arguments):
+    root = _safe_path(cwd, arguments.get("path"), allow_root=True)
+    if not os.path.isdir(root) or os.path.islink(root):
+        raise ValueError("list path is not a regular directory")
+    recursive = arguments.get("recursive", False)
+    if not isinstance(recursive, bool):
+        raise ValueError("recursive must be boolean")
+
+    files = []
+    directories = [root]
+    while directories:
+        directory = directories.pop()
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            if entry.is_file(follow_symlinks=False):
+                files.append(os.path.relpath(entry.path, cwd))
+                if len(files) >= 1000:
+                    files.sort()
+                    content = "\n".join(files)
+                    return {"ok": True, "message": "file listing reached the 1000 file limit", "content": content}
+            elif recursive and entry.name != ".git" and entry.is_dir(follow_symlinks=False):
+                directories.append(entry.path)
+
+    files.sort()
+    content = "\n".join(files) if files else "No files found."
+    return {"ok": True, "message": f"listed {len(files)} file(s)", "content": content}
+
+
+class _HTMLContentParser(HTMLParser):
+    """Extract readable HTML content without adding a parser dependency."""
+
+    def __init__(self, markdown=False):
+        super().__init__(convert_charrefs=True)
+        self.markdown = markdown
+        self.parts = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip_depth or tag in {"script", "style", "noscript", "iframe", "object", "embed"}:
+            self.skip_depth += 1
+            return
+        if self.markdown:
+            if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                self.parts.append("\n" + "#" * int(tag[1]) + " ")
+            elif tag == "li":
+                self.parts.append("\n- ")
+            elif tag == "br":
+                self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if self.skip_depth:
+            self.skip_depth -= 1
+            return
+        if self.markdown and tag in {"p", "div", "section", "article", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "li"}:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip_depth:
+            self.parts.append(data)
+
+    def output(self):
+        text = "".join(self.parts)
+        text = html.unescape(text)
+        if self.markdown:
+            lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+            return re.sub(r"\n{3,}", "\n\n", "\n".join(line for line in lines if line)).strip()
+        return re.sub(r"\s+", " ", text).strip()
+
+
+def _webfetch(arguments):
+    if requests is None:
+        raise ValueError("web tools need the Python package 'requests'")
+    if not isinstance(arguments, dict):
+        raise ValueError("webfetch requires an argument object")
+    url = arguments.get("url")
+    if not isinstance(url, str) or not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError("URL must start with http:// or https://")
+    output_format = arguments.get("format", "markdown")
+    if output_format not in {"text", "markdown", "html"}:
+        raise ValueError("webfetch format must be text, markdown, or html")
+    timeout = arguments.get("timeout", 30)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
+        raise ValueError("webfetch timeout must be a non-negative number of seconds")
+    timeout = min(timeout, 120)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; BasaltEdit/1.0)",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if output_format == "markdown":
+        headers["Accept"] = "text/markdown, text/x-markdown, text/plain, text/html, */*;q=0.1"
+    elif output_format == "text":
+        headers["Accept"] = "text/plain, text/markdown, text/html, */*;q=0.1"
+    else:
+        headers["Accept"] = "text/html, application/xhtml+xml, text/plain, text/markdown, */*;q=0.1"
+    response = requests.get(url, headers=headers, timeout=timeout, stream=True)
+    response.raise_for_status()
+    content_length = response.headers.get("Content-Length")
+    if content_length and int(content_length) > 5 * 1024 * 1024:
+        raise ValueError("Response too large (exceeds 5MB limit)")
+    body = response.content
+    if len(body) > 5 * 1024 * 1024:
+        raise ValueError("Response too large (exceeds 5MB limit)")
+    content_type = response.headers.get("Content-Type", "")
+    content = body.decode(response.encoding or "utf-8", errors="replace")
+    if "text/html" in content_type:
+        if output_format == "text":
+            parser = _HTMLContentParser()
+            parser.feed(content)
+            content = parser.output()
+        elif output_format == "markdown":
+            parser = _HTMLContentParser(markdown=True)
+            parser.feed(content)
+            content = parser.output()
+    return {"ok": True, "message": f"fetched {url} ({content_type or 'unknown content type'})", "content": content}
+
+
+def _parse_mcp_search_response(body):
+    payloads = [body.strip()]
+    payloads.extend(line[6:] for line in body.splitlines() if line.startswith("data: "))
+    for payload in payloads:
+        if not payload or not payload.startswith("{"):
+            continue
+        try:
+            data = json.loads(payload)
+            content = data.get("result", {}).get("content", [])
+            for item in content:
+                if item.get("text"):
+                    return item["text"]
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return None
+
+
+def _websearch(arguments):
+    if requests is None:
+        raise ValueError("web tools need the Python package 'requests'")
+    if not isinstance(arguments, dict) or not isinstance(arguments.get("query"), str) or not arguments["query"].strip():
+        raise ValueError("websearch requires a non-empty query")
+    query = arguments["query"]
+    num_results = arguments.get("numResults", 8)
+    if isinstance(num_results, bool) or not isinstance(num_results, (int, float)) or num_results < 1:
+        raise ValueError("websearch numResults must be a positive number")
+    search_type = arguments.get("type", "auto")
+    livecrawl = arguments.get("livecrawl", "fallback")
+    if search_type not in {"auto", "fast", "deep"} or livecrawl not in {"fallback", "preferred"}:
+        raise ValueError("invalid websearch type or livecrawl mode")
+    provider = os.environ.get("OPENCODE_WEBSEARCH_PROVIDER")
+    if provider not in {"exa", "parallel"}:
+        provider = "exa" if os.environ.get("EXA_API_KEY") else "parallel"
+    if provider == "parallel":
+        url = "https://search.parallel.ai/mcp"
+        tool = "web_search"
+        payload = {"objective": query, "search_queries": [query]}
+        headers = {"User-Agent": "BasaltEdit/1.0"}
+        if os.environ.get("PARALLEL_API_KEY"):
+            headers["Authorization"] = "Bearer " + os.environ["PARALLEL_API_KEY"]
+    else:
+        api_key = os.environ.get("EXA_API_KEY")
+        url = "https://mcp.exa.ai/mcp" + (("?exaApiKey=" + requests.utils.quote(api_key, safe="")) if api_key else "")
+        tool = "web_search_exa"
+        payload = {"query": query, "type": search_type, "numResults": num_results, "livecrawl": livecrawl}
+        if "contextMaxCharacters" in arguments:
+            payload["contextMaxCharacters"] = arguments["contextMaxCharacters"]
+        headers = {"Accept": "application/json, text/event-stream"}
+    if provider == "parallel":
+        headers["Accept"] = "application/json, text/event-stream"
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": payload}}
+    response = requests.post(url, headers=headers, json=request, timeout=25)
+    response.raise_for_status()
+    content = _parse_mcp_search_response(response.text) or "No search results found. Please try a different query."
+    return {"ok": True, "message": f"searched the web for {query}", "content": content}
+
+
+def apply_filesystem_tool(cwd, name, arguments):
+    """Apply one explicitly requested filesystem operation inside cwd."""
+    path = _safe_path(cwd, arguments.get("path"))
+    if os.path.lexists(path):
+        if os.path.islink(path):
+            raise ValueError("symbolic links are not allowed")
+        exists = True
+    else:
+        exists = False
+
+    if name in FILE_LINE_TOOL_NAMES:
+        if not exists or not os.path.isfile(path):
+            raise FileNotFoundError(f"file does not exist: {arguments['path']}")
+        if os.path.getsize(path) > 1024 * 1024:
+            raise ValueError("file is larger than the 1 MiB editing limit")
+
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            original_text = handle.read()
+        newline = "\r\n" if "\r\n" in original_text else "\n"
+        document = original_text.splitlines()
+
+        if name == "insert_lines":
+            line = arguments.get("line")
+            content = arguments.get("content")
+            if not isinstance(line, int) or not isinstance(content, list):
+                raise ValueError("insert_lines has invalid file arguments")
+            if line < 1 or line > len(document) + 1:
+                raise ValueError("insert line is outside the file")
+            if not all(isinstance(item, str) for item in content):
+                raise ValueError("insert content must contain strings")
+            document[line - 1:line - 1] = content
+        else:
+            start = arguments.get("start_line")
+            end = arguments.get("end_line")
+            expected = arguments.get("expected")
+            if not all(isinstance(value, int) for value in (start, end)):
+                raise ValueError(f"{name} has invalid file line range")
+            if not isinstance(expected, list):
+                raise ValueError(f"{name}: expected must be a list of strings, got {type(expected).__name__}")
+            if not all(isinstance(item, str) for item in expected):
+                raise ValueError(f"{name}: every expected item must be a string")
+            expected = _normalize_expected(document, start, end, expected)
+            if end - start + 1 != len(expected):
+                raise ValueError(f"{name} expected length does not match file line range")
+            _check_range(document, start, end, expected)
+
+            replacement = [] if name == "delete_lines" else arguments.get("replacement")
+            if not isinstance(replacement, list):
+                raise ValueError(f"{name}: replacement must be a list of strings, got {type(replacement).__name__}")
+            if not all(isinstance(item, str) for item in replacement):
+                raise ValueError(f"{name}: every replacement item must be a string")
+            document[start - 1:end] = replacement
+
+        updated_text = newline.join(document)
+        if document and original_text.endswith(("\n", "\r")):
+            updated_text += newline
+        if updated_text != original_text:
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                handle.write(updated_text)
+        return {"ok": True, "message": f"{name} applied to file {arguments['path']}"}
+
+    if name == "chmod":
+        if not exists or not os.path.isfile(path):
+            raise FileNotFoundError(f"file does not exist: {arguments['path']}")
+        mode = os.stat(path, follow_symlinks=False).st_mode
+        os.chmod(path, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH, follow_symlinks=False)
+        return {"ok": True, "message": f"made file executable {arguments['path']}"}
+
+    if name == "create_file":
+        content = arguments.get("content")
+        if not isinstance(content, str):
+            raise ValueError("file content must be a string")
+        if exists:
+            raise FileExistsError(f"path already exists: {arguments['path']}")
+        parent = os.path.dirname(path)
+        if not os.path.isdir(parent) or os.path.islink(parent):
+            raise ValueError("file parent folder does not exist or is a symbolic link")
+        with open(path, "x", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+        return {"ok": True, "message": f"created file {arguments['path']}"}
+
+    if name == "create_folder":
+        if exists:
+            raise FileExistsError(f"path already exists: {arguments['path']}")
+        parent = os.path.dirname(path)
+        if not os.path.isdir(parent) or os.path.islink(parent):
+            raise ValueError("parent folder does not exist or is a symbolic link")
+        os.mkdir(path)
+        return {"ok": True, "message": f"created folder {arguments['path']}"}
+
+    if name == "delete_file":
+        if not exists or not os.path.isfile(path):
+            raise FileNotFoundError(f"file does not exist: {arguments['path']}")
+        os.remove(path)
+        return {"ok": True, "message": f"deleted file {arguments['path']}"}
+
+    if name == "delete_folder":
+        recursive = arguments.get("recursive")
+        if not isinstance(recursive, bool):
+            raise ValueError("recursive must be boolean")
+        if not exists or not os.path.isdir(path):
+            raise FileNotFoundError(f"folder does not exist: {arguments['path']}")
+        if recursive:
+            shutil.rmtree(path)
+        else:
+            os.rmdir(path)
+        return {"ok": True, "message": f"deleted folder {arguments['path']}"}
+
+    raise ValueError(f"unknown filesystem tool: {name}")
+
+
+MAX_EXTRACT_MEMBERS = 10000
+MAX_EXTRACT_SIZE = 100 * 1024 * 1024
+
+
+def _archive_member_path(destination, member_name):
+    normalized = member_name.replace("\\", "/")
+    if not normalized or normalized.startswith("/") or ntpath.isabs(normalized):
+        raise ValueError("archive contains an absolute path")
+    parts = normalized.split("/")
+    if any(part in ("", ".") for part in parts[:-1]) or any(part == ".." for part in parts):
+        raise ValueError("archive contains a path outside the destination")
+    target = os.path.realpath(os.path.join(destination, *parts))
+    if os.path.commonpath([destination, target]) != destination:
+        raise ValueError("archive contains a path outside the destination")
+    return target
+
+
+def _extract_archive(cwd, arguments, max_size=None):
+    if not isinstance(arguments, dict):
+        raise ValueError("extract requires an argument object")
+    archive = _safe_path(cwd, arguments.get("archive"))
+    if not os.path.isfile(archive) or os.path.islink(archive):
+        raise ValueError("archive must be a regular file")
+    destination_value = arguments.get("destination", ".")
+    destination = _safe_path(cwd, destination_value, allow_root=True)
+    if max_size is None:
+        max_size = MAX_EXTRACT_SIZE
+    if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 1:
+        raise ValueError("extract maximum size must be a positive integer")
+    os.makedirs(destination, exist_ok=True)
+    if os.path.islink(destination):
+        raise ValueError("extract destination must not be a symbolic link")
+
+    members = []
+    total_size = 0
+    try:
+        if zipfile.is_zipfile(archive):
+            with zipfile.ZipFile(archive) as handle:
+                for info in handle.infolist():
+                    if len(members) >= MAX_EXTRACT_MEMBERS:
+                        raise ValueError("archive contains too many members")
+                    target = _archive_member_path(destination, info.filename)
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == stat.S_IFLNK:
+                        raise ValueError("symbolic links are not allowed in archives")
+                    is_directory = info.is_dir() or info.filename.endswith(("/", "\\"))
+                    if not is_directory:
+                        total_size += info.file_size
+                        if total_size > max_size:
+                            raise ValueError("archive exceeds the configured uncompressed limit")
+                    members.append((info, target, is_directory))
+                for info, target, is_directory in members:
+                    if is_directory:
+                        os.makedirs(target, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with handle.open(info) as source, open(target, "wb") as output:
+                        shutil.copyfileobj(source, output, length=1024 * 1024)
+        else:
+            with tarfile.open(archive, "r:*") as handle:
+                for info in handle.getmembers():
+                    if len(members) >= MAX_EXTRACT_MEMBERS:
+                        raise ValueError("archive contains too many members")
+                    target = _archive_member_path(destination, info.name)
+                    if not (info.isdir() or info.isfile()):
+                        raise ValueError("only regular files and directories are allowed in archives")
+                    if info.isfile():
+                        total_size += info.size
+                        if total_size > max_size:
+                            raise ValueError("archive exceeds the configured uncompressed limit")
+                    members.append((info, target, info.isdir()))
+                for info, target, is_directory in members:
+                    if is_directory:
+                        os.makedirs(target, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    source = handle.extractfile(info)
+                    if source is None:
+                        raise ValueError(f"could not read archive member: {info.name}")
+                    with source, open(target, "wb") as output:
+                        shutil.copyfileobj(source, output, length=1024 * 1024)
+    except (zipfile.BadZipFile, tarfile.TarError) as error:
+        raise ValueError(f"unsupported or invalid archive: {error}") from error
+    return {"ok": True, "message": f"extracted {len(members)} member(s) to {destination_value}"}
+
+
+def apply_tool(document, name, arguments, cwd=None, extract_max_size=None):
+    """Validate and apply one tool call using 1-based snapshot line numbers.
+
+    In range-edit mode, ``document`` is only the selected Vim range, so all
+    buffer-tool line arguments are relative to that range rather than the full
+    Vim buffer.
+    """
+    if name == "read_file":
+        if cwd is None:
+            raise ValueError("read_file requires a current directory")
+        return _read_file(cwd, arguments)
+    if name == "glob":
+        if cwd is None:
+            raise ValueError("glob requires a current directory")
+        return _glob_files(cwd, arguments)
+    if name == "grep":
+        if cwd is None:
+            raise ValueError("grep requires a current directory")
+        return _grep_files(cwd, arguments)
+    if name == "list_files":
+        if cwd is None:
+            raise ValueError("list_files requires a current directory")
+        return _list_files(cwd, arguments)
+    if name == "webfetch":
+        return _webfetch(arguments)
+    if name == "websearch":
+        return _websearch(arguments)
+    if name == "todowrite":
+        raise ValueError("todowrite must be executed by Vim's main thread")
+    if name in EXTRACT_TOOL_NAMES:
+        if cwd is None:
+            raise ValueError("extract requires a current directory")
+        return _extract_archive(cwd, arguments, extract_max_size)
+    if name in MAKE_TOOL_NAMES:
+        raise ValueError("make must be executed by Vim's main thread")
+    if name in CHECK_TOOL_NAMES:
+        raise ValueError("vim-check must be executed by Vim's main thread")
+    if name in FILE_TOOL_NAMES:
+        if cwd is None:
+            raise ValueError("filesystem tools require a current directory")
+        return apply_filesystem_tool(cwd, name, arguments)
+
+    if name == "buf_insert_lines":
+        line = arguments.get("line")
+        content = arguments.get("content")
+        if not isinstance(line, int) or not isinstance(content, list):
+            raise ValueError("buf_insert_lines has invalid arguments")
+        if line < 1 or line > len(document) + 1:
+            raise ValueError("insert line is outside the editable snapshot")
+        if not all(isinstance(item, str) for item in content):
+            raise ValueError("insert content must contain strings")
+        document[line - 1:line - 1] = content
+        return {"ok": True, "message": f"inserted {len(content)} line(s) at {line}"}
+
+    if name in ("buf_delete_lines", "buf_replace_lines"):
+        start = arguments.get("start_line")
+        end = arguments.get("end_line")
+        expected = arguments.get("expected")
+        if not all(isinstance(value, int) for value in (start, end)):
+            raise ValueError(f"{name} has invalid line range")
+        if not isinstance(expected, list):
+            raise ValueError(f"{name}: expected must be a list of strings, got {type(expected).__name__}")
+        if not all(isinstance(item, str) for item in expected):
+            raise ValueError(f"{name}: every expected item must be a string")
+        expected = _normalize_expected(document, start, end, expected)
+        if end - start + 1 != len(expected):
+            raise ValueError(f"{name} expected length does not match line range")
+        _check_range(document, start, end, expected)
+
+        if name == "buf_delete_lines":
+            replacement = []
+        else:
+            replacement = arguments.get("replacement")
+            if not isinstance(replacement, list):
+                raise ValueError(f"{name}: replacement must be a list of strings, got {type(replacement).__name__}")
+            if not all(isinstance(item, str) for item in replacement):
+                raise ValueError(f"{name}: every replacement item must be a string")
+        document[start - 1:end] = replacement
+        return {"ok": True, "message": f"{name} applied to lines {start}-{end}"}
+
+    raise ValueError(f"unknown edit tool: {name}")
+
+
+def _load_project_instructions(cwd, use_agents_md_file=True, use_claude_md_file=True):
+    instructions = []
+    current = os.path.realpath(cwd)
+    while True:
+        filenames = []
+        if use_agents_md_file:
+            filenames.append("AGENTS.md")
+        if use_claude_md_file:
+            filenames.append("CLAUDE.md")
+        for filename in filenames:
+            path = os.path.join(current, filename)
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            try:
+                if os.path.getsize(path) <= 128 * 1024:
+                    with open(path, "r", encoding="utf-8") as handle:
+                        instructions.append((os.path.relpath(path, cwd), handle.read()))
+            except (OSError, UnicodeDecodeError):
+                continue
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return list(reversed(instructions))
+
+
+def _system_prompt(settings):
+    cwd = settings.get("cwd") or os.getcwd()
+    model = settings.get("model") or basalt_api.DEFAULT_MODEL
+    lines = [
+        "You are a precise coding agent operating inside Vim.",
+        f"Model: {model}.",
+        f"Working directory: {cwd}",
+        f"Operating system: {os.name}",
+        "Use only the supplied tools for changes and execution. Do not return rewritten files as a substitute for tool calls.",
+        "Use tools only through the provided tool-calling interface.",
+        "Never write or imitate tool-call markup in normal response text.",
+        "Do not manually emit <tool_call>, <function=...>, <parameter=...>,",
+        "JSON tool calls, or similar syntax.",
+        "When a tool is required, invoke the supplied tool directly.",
+        "vim-make and vim-check are tool names, not executable paths; never pass either name to execute.",
+        "Build with the supplied vim-make tool. When bubblewrap is available, execute may run standard system tools inside the sandbox for testing, but never use it to bypass the supplied tool interfaces.",
+        "Only build compiled languages like C/C++, don't use vim-make for scripting languages like Python.",
+        "Use the supplied Git tools for repository tracking; never use execute to invoke Git.",
+        "If not Git tools where supplied, don't track anything in Git.",
+        "Use buf_replace_lines instead of calling sed for the current buffer range.\n",
+        "Task tracking"
+        "Use the todowrite tool for non-trivial tasks that involve multiple distinct steps."
+        "Use it when:"
+        "- the task requires 3 or more distinct actions"
+        "- the user asks for several changes"
+        "- you discover additional work while implementing"
+        "- maintaining state will help avoid forgetting work"
+        "Do not use it for simple questions or single-step edits."
+        "Before starting a tracked item, mark it in_progress."
+        "When finished, immediately mark it completed."
+        "Only one item should be in_progress at a time."
+        "Complete all applicable todo items before finishing the response.",
+    ]
+    # detect Windows
+    if os.name == "nt":
+        lines.extend(["Always add a shebang to Python files: `#/usr/bin/env python3`"])
+    else:
+        lines.extend(["Always add a shebang to Python files: `#/usr/bin/env python3` and make the file executable."])
+
+    if settings.get("mode", "build") == "plan":
+        lines.extend([
+            "This is Plan mode.",
+            "You are planning only. Don't change any files.",
+            "You have read-only project access. Use the supplied read tools to inspect the project and todowrite to track the plan in the Vim session.",
+            "If asked to create or modify files, deny the request and explain that Plan mode is read-only.",
+            "Do not modify buffers or files, execute commands, build, run checkers, or change Git state.",
+            "Finish by presenting a concrete implementation plan; do not implement it.",
+        ])
+    elif settings.get("explain_mode", False):
+        lines.extend([
+            "This is a read-only code explanation request.",
+            "Use only the supplied inspection tools to inspect the selected code or related files.",
+            "Do not modify buffers or files and do not call tools that are not supplied.",
+        ])
+    elif settings.get("range_mode", True):
+        lines.extend([
+            "This is a range edit inside the current Vim buffer.",
+            "Modify only the specified buffer range with the buffer edit tools. Do not create, delete, or modify files.",
+            "Reading and searching other files is allowed for context.",
+        ])
+    else:
+        lines.extend([
+            "This is a workspace edit. You may read and modify project files below the working directory with the filesystem tools.",
+            "Keep all paths relative to the working directory and never use absolute paths or '..'.",
+            "Use insert_lines, delete_lines, and replace_lines for files; their line numbers are absolute 1-based file line numbers.",
+            "When a language checker is configured, use vim-check after changes instead of vim-make.",
+        ])
+    configured = settings.get("instructions")
+    if configured:
+        lines.append("Configured instructions:\n" + configured)
+    for filename, content in _load_project_instructions(
+            cwd,
+            settings.get("use_agents_md_file", True),
+            settings.get("use_claude_md_file", True)):
+        lines.append(f"Instructions from {filename}:\n{content}")
+    return "\n\n".join(lines)
+
+
+def _edit_prompt(request, code, filetype, settings):
+    if settings.get("mode", "build") == "plan":
+        context = ""
+        if settings.get("range_mode", True):
+            start_line = settings.get("start_line", 1)
+            end_line = settings.get("end_line", len(code))
+            filename = settings.get("filename") or "[No filename]"
+            numbered = "\n".join(f"{index}|{line}" for index, line in enumerate(code, start_line))
+            context = (
+                f"\n\nCurrent Vim buffer: {filename}\n"
+                f"Selected range: lines {start_line}-{end_line}\n\n{numbered}"
+            )
+        return (
+            f"User request:\n{request}\n\n"
+            "We are in Plan mode. Inspect the current code and related project files as needed, "
+            "then produce a detailed implementation plan. If asked to create or modify files, deny the request "
+            "because Plan mode is read-only. Do not modify anything. Don't try to work around the read-only restriction."
+            + context
+        )
+    if not settings.get("range_mode", True):
+        return (
+            f"User request:\n{request}\n\n"
+            "Work across the project as needed using the filesystem and inspection tools. "
+            "Validate changes with vim-make before finishing."
+        )
+
+    start_line = settings.get("start_line", 1)
+    # The model sees absolute Vim numbers for context, but tool arguments use
+    # positions relative to the editable snapshot passed in as ``code``.
+    numbered = "\n".join(
+        f"{index}|{line}" for index, line in enumerate(code, start_line)
+    )
+
+    filename = settings.get("filename") or "[No filename]"
+    end_line = settings.get("end_line", len(code))
+
+    if settings.get("explain_mode", False):
+        return (
+            f"Explain the following {filetype or 'text'} code in detail.\n\n"
+            "Describe its purpose, important control flow, dependencies, and any relevant issues. "
+            "This is a read-only explanation request. Do not call tools if not necessary. "
+            "Do not modify any buffers or files.\n\n"
+            f"Current Vim buffer: {filename}\n"
+            f"Selected range: lines {start_line}-{end_line}\n\n"
+            f"{numbered}"
+        )
+
+    return (
+        f"User request:\n{request}\n\n"
+        f"Current Vim buffer: {filename}\n"
+        f"Filetype: {filetype or 'text'}\n"
+        f"Editable range: lines {start_line}-{end_line}\n\n"
+
+        "Modify only this range in the current Vim buffer with the buffer edit tools. "
+        "Do not create, delete, or modify any files. "
+        "Reading and searching other files is allowed.\n\n"
+
+        "The buffer snapshot below uses this format:\n"
+        "<vim-line-number>|<exact-buffer-content>\n\n"
+        "The line number and '|' separator are metadata and are not part of the buffer. "
+        "Everything after '|' is the exact buffer content. "
+        "Preserve it exactly when constructing expected text, including leading whitespace, "
+        "tabs, trailing whitespace, and empty lines.\n\n"
+
+        "Buffer edit tool line numbers are relative to the editable range: "
+        f"tool line 1 is Vim line {start_line}, "
+        f"tool line 2 is Vim line {start_line + 1}, and so on. "
+        "Do not use the displayed Vim line numbers as tool line arguments.\n\n"
+
+        "For buf_delete_lines and buf_replace_lines, expected must match the current buffer text exactly. "
+        "Prefer the smallest possible edit and avoid including unchanged surrounding lines "
+        "unless necessary. "
+        "Validate changes with vim-make when appropriate, then stop.\n\n"
+
+        f"{numbered}"
+    )
+
+
+def _request_diagnostic(request):
+    sections = []
+    for title, value in (
+        ("Messages", request.get("messages", [])),
+        ("Tools", request.get("tools", [])),
+        ("Request options", {key: value for key, value in request.items() if key not in ("messages", "tools")}),
+    ):
+        sections.extend([
+            f"#StartDiagnostic {title}",
+            json.dumps(value, indent=2),
+            "#EndDiagnostic",
+        ])
+    return "\n".join(sections)
+
+
+def _context_length(host, model, key):
+    """Return the model's context size, or None if the server does not say."""
+    try:
+        for entry in basalt_api.get_json(host, "/v1/models", key=key, timeout=10).get("data", []):
+            if entry.get("id") == model:
+                return entry.get("context_length")
+    except basalt_api.BasaltError:
+        pass
+    return None
+
+
+def _basalt_request(messages, settings, tools):
+    host = settings.get("url") or basalt_api.DEFAULT_HOST
+    model = settings.get("model") or basalt_api.DEFAULT_MODEL
+    key = basalt_api.api_key(settings.get("credentialname"))
+    if "context_length" not in settings:
+        settings["context_length"] = _context_length(host, model, key)
+    request = basalt_api.chat_body(model, messages, settings.get("options") or DEFAULT_OPTIONS,
+                                   settings.get("reasoning_effort", ""), tools=tools)
+    if settings.get("show_llm_request", False):
+        _progress(_request_diagnostic(request), fold=True, fold_title="LLM request")
+    content = []
+    tool_calls = {}
+    usage = None
+    finish_reason = None
+    for chunk in basalt_api.stream_chat(host, request, key, settings.get("timeout", 300)):
+        _check_cancelled()
+        usage = chunk.get("usage") or usage
+        for choice in chunk.get("choices") or []:
+            finish_reason = choice.get("finish_reason") or finish_reason
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                content.append(delta["content"])
+            for call in delta.get("tool_calls") or []:
+                target = tool_calls.setdefault(call.get("index", len(tool_calls)), {
+                    "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                target["id"] = call.get("id") or target["id"]
+                function = call.get("function") or {}
+                target["function"]["name"] = function.get("name") or target["function"]["name"]
+                target["function"]["arguments"] += function.get("arguments") or ""
+    if finish_reason == "length":
+        raise ValueError("the reply was cut off at max_tokens; raise it in g:basalt_edit_options")
+    message = {"role": "assistant", "content": "".join(content)}
+    if tool_calls:
+        message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
+    if usage:
+        message["_basalt_usage"] = usage
+    return message
+
+
+def _context_usage(message, settings):
+    usage = message.get("_basalt_usage") or {}
+    used = usage.get("total_tokens")
+    limit = settings.get("context_length")
+    if not isinstance(used, int) or not isinstance(limit, int) or limit <= 0:
+        return None
+
+    def format_tokens(value):
+        return f"{value / 1000:.1f}k" if value >= 1000 else str(value)
+
+    return f"Context: {format_tokens(used)} / {format_tokens(limit)} ({round(used * 100 / limit)}%)"
+
+
+def _run_edit(request, code, filetype, settings):
+    previous_messages = settings.get("messages")
+    range_mode = settings.get("range_mode", True)
+    mode = settings.get("mode", "build")
+    if mode not in ("plan", "build"):
+        raise ValueError("mode must be 'plan' or 'build'")
+    if mode == "plan":
+        tools = [tool for tool in TODO_TOOLS + INSPECTION_TOOLS + WEB_TOOLS + AVAILABLE_GIT_TOOLS
+                 if tool["function"]["name"] in PLAN_TOOL_NAMES]
+    elif settings.get("explain_mode", False):
+        tools = INSPECTION_TOOLS + WEB_TOOLS
+    else:
+        tools = RANGE_TOOLS if range_mode else WORKSPACE_TOOLS
+        if settings.get("quickfix_checker", False):
+            tools = [tool for tool in tools if tool["function"]["name"] != "vim-make"]
+        elif settings.get("quickfix_mode", False):
+            tools = [tool for tool in tools if tool["function"]["name"] != "vim-check"]
+    if previous_messages:
+        messages = list(previous_messages)
+        system_prompt = _system_prompt(settings)
+        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+            messages[0] = {"role": "system", "content": system_prompt}
+        else:
+            messages.insert(0, {"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": _edit_prompt(request, code, filetype, settings)})
+    else:
+        messages = [
+            {"role": "system", "content": _system_prompt(settings)},
+            {"role": "user", "content": _edit_prompt(request, code, filetype, settings)},
+        ]
+    # Keep tool coordinates relative to this range while the model is editing.
+    document = list(code)
+    operations = []
+    _progress(f"Starting Basalt request with {settings.get('model') or basalt_api.DEFAULT_MODEL}")
+    _info(f"range_mode: {range_mode}")
+
+    tool_names = [tool["function"]["name"] for tool in tools]
+    _info(f"available tools: {tool_names}")
+
+    max_operations = settings.get("max_operations", MAX_TOOL_CALLS)
+    if isinstance(max_operations, bool) or not isinstance(max_operations, int) or max_operations < 1:
+        raise ValueError("max_operations must be a positive integer")
+    for call_number in range(max_operations):
+        _check_cancelled()
+        _progress(f"Waiting for model response ({call_number + 1}/{max_operations})")
+        if log is not None:
+            log.debug("Complete edit prompt:\n" + json.dumps({"messages": messages, "tools": tools}, indent=2))
+        message = _basalt_request(messages, settings, tools)
+        context = _context_usage(message, settings)
+        if context:
+            _progress(context)
+        tool_calls = message.get("tool_calls", [])
+        messages.append({key: value for key, value in message.items() if key != "_basalt_usage"})
+        if not tool_calls:
+            content = message.get("content", "")
+            _progress("Model finished" if not content else f"Model: {content.strip()}")
+            return operations, messages
+
+        for call in tool_calls:
+            _check_cancelled()
+            name = call.get("function", {}).get("name")
+            raw_arguments = call.get("function", {}).get("arguments") or "{}"
+            call_id = call.get("id", "")
+            arguments = json.loads(raw_arguments) if isinstance(raw_arguments, str) else raw_arguments
+            original_arguments = arguments
+            if name in ("buf_insert_lines", "insert_lines") and isinstance(arguments, dict) and isinstance(arguments.get("content"), str):
+                arguments = dict(arguments)
+                arguments["content"] = arguments["content"].splitlines()
+            if name in ("buf_delete_lines", "buf_replace_lines", "delete_lines", "replace_lines") and isinstance(arguments, dict):
+                arguments = dict(arguments)
+                for key in ("expected", "replacement"):
+                    if isinstance(arguments.get(key), str):
+                        arguments[key] = arguments[key].splitlines()
+            if name == "execute" and isinstance(arguments, dict) and arguments.get("path") in MAKE_TOOL_NAMES | CHECK_TOOL_NAMES:
+                virtual_tool = arguments["path"]
+                if "arguments" not in arguments or not isinstance(arguments.get("arguments"), list):
+                    name = virtual_tool
+                    arguments = {"arguments": ""} if virtual_tool in MAKE_TOOL_NAMES else {}
+            if log is not None:
+                log.debug(f"Tool call: {name} {json.dumps(arguments)}")
+            display_arguments = dict(arguments) if isinstance(arguments, dict) else arguments
+            if isinstance(original_arguments, dict) and isinstance(original_arguments.get("content"), str):
+                display_arguments = dict(display_arguments)
+                display_arguments["content"] = f"<{len(original_arguments['content'])} characters>"
+            fold_path = arguments.get("path") if isinstance(arguments, dict) else None
+            fold_title = f"{name} {fold_path}" if fold_path else name
+            if name in ("grep", "glob") and isinstance(arguments, dict) and arguments.get("pattern"):
+                fold_title += f" {arguments['pattern']}"
+            call_json = json.dumps(display_arguments, indent=2)
+            _progress(f"Tool call: {name}\n{call_json}", tool=name, arguments=arguments, fold=True, fold_title=fold_title)
+            try:
+                if mode == "plan" and name not in PLAN_TOOL_NAMES:
+                    raise ValueError("tool is not available in Plan mode; Plan mode is read-only")
+                if settings.get("range_mode", True) and name in FILE_TOOL_NAMES | EXTRACT_TOOL_NAMES:
+                    raise ValueError("filesystem tools are not allowed during a range edit")
+                if not settings.get("range_mode", True) and name in BUFFER_TOOL_NAMES:
+                    raise ValueError("buffer edit tools require an editable range")
+                if settings.get("range_mode", True) and name in GIT_TOOL_NAMES - GIT_READ_TOOL_NAMES:
+                    raise ValueError("Git write tools are not allowed during a range edit")
+                if name in MAKE_TOOL_NAMES:
+                    result = _request_make(arguments)
+                elif name in CHECK_TOOL_NAMES:
+                    result = _request_check(arguments)
+                elif name in EXECUTE_TOOL_NAMES:
+                    result = _request_execute(arguments, settings.get("cwd"), settings.get("sandbox_system_tools", False))
+                elif name in TODO_TOOL_NAMES:
+                    result = _request_todo(arguments)
+                elif name in GIT_TOOL_NAMES:
+                    result = _run_git_tool(settings.get("cwd"), name, arguments)
+                else:
+                    result = apply_tool(document, name, arguments, settings.get("cwd"), settings.get("extract_max_size"))
+                _check_cancelled()
+                if name not in INSPECTION_TOOL_NAMES and name not in WEB_TOOL_NAMES and name not in EXTRACT_TOOL_NAMES and name not in MAKE_TOOL_NAMES and name not in CHECK_TOOL_NAMES and name not in EXECUTE_TOOL_NAMES and name not in GIT_TOOL_NAMES and name not in TODO_TOOL_NAMES:
+                    operation = {"tool": name, "arguments": arguments}
+                    operations.append(operation)
+                details = {
+                    "tool": name,
+                    "path": arguments.get("path"),
+                    "fold_append": name,
+                    "fold_title": fold_title,
+                    "fold_status": "SUCCESS" if result.get("ok", False) else "FAILED",
+                }
+                diagnostic = result.get("content") or result.get("output")
+                details["fold_content"] = result["message"]
+                if diagnostic:
+                    details["fold_content"] += "\n" + diagnostic
+                _progress(result["message"], **details)
+            except EditCancelled:
+                raise
+            except Exception as error:
+                result = {"ok": False, "error": str(error)}
+                _progress(
+                    f"Tool error: {error}; request: {json.dumps(arguments)}",
+                    tool=name,
+                    arguments=arguments,
+                    fold_append=name,
+                    fold_title=fold_title,
+                    fold_status="FAILED",
+                    fold_content=f"Tool error: {error}",
+                )
+                if settings.get("stop_on_error", False):
+                    raise ValueError(f"{name} failed: {error}") from error
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps(result)})
+    raise ValueError(f"model exceeded the {max_operations}-operation limit")
+
+
+def _worker(request, code, filetype, settings):
+    global g_result, g_operations, g_errormsg, g_messages
+    try:
+        operations, messages = _run_edit(request, code, filetype, settings)
+        _progress(f"Validated {len(operations)} operation(s)")
+        with g_thread_lock:
+            g_operations = operations
+            g_messages = messages
+            g_result = "Done"
+    except EditCancelled as error:
+        _progress("Edit cancelled by user")
+        with g_thread_lock:
+            g_operations = []
+            g_errormsg = str(error)
+            g_result = "Cancelled"
+    except Exception as error:
+        log.error(f"Error in tool-based edit: {error}")
+        _progress(f"Error: {error}")
+        with g_thread_lock:
+            g_operations = []
+            g_errormsg = str(error)
+            g_result = "Error"
+
+
+def start_vim_edit_code(request, code, filetype, settings):
+    global g_editing_thread, g_result, g_operations, g_errormsg, g_progress_events, g_messages
+    if log is None:
+        SetLogLevel(0)
+    settings = dict(settings)
+    with g_thread_lock:
+        if settings.get("continue_history") and g_messages:
+            settings["messages"] = list(g_messages)
+        elif not settings.get("continue_history"):
+            g_messages = []
+    with g_thread_lock:
+        g_result = "InProgress"
+        g_operations = []
+        g_errormsg = ""
+        g_progress_events = []
+    g_cancel_event.clear()
+    g_editing_thread = threading.Thread(target=_worker, args=(request, list(code), filetype, settings), daemon=True)
+    g_editing_thread.start()
+
+
+def get_job_status():
+    with g_thread_lock:
+        if g_editing_thread and g_editing_thread.is_alive():
+            return "InProgress", [], ""
+        return g_result, list(g_operations), g_errormsg
+
+
+def get_progress_events():
+    with g_thread_lock:
+        return list(g_progress_events)
+
+
+def apply_operations(bufnr, firstline, lastline, operations):
+    """Apply validated relative-range operations to the actual Vim buffer."""
+    import vim
+
+    buffer = vim.buffers[bufnr]
+    original = list(buffer[firstline - 1:lastline])
+    document = list(original)
+    changed_ranges = []
+    for operation in operations:
+        if operation["tool"] not in FILE_TOOL_NAMES:
+            arguments = operation["arguments"]
+            if operation["tool"] == "buf_insert_lines":
+                start = firstline + arguments["line"] - 1
+                end = start + max(len(arguments["content"]) - 1, 0)
+            else:
+                # Tool arguments address the sliced document; changed signs
+                # must use the corresponding absolute Vim line numbers.
+                start = firstline + arguments["start_line"] - 1
+                replacement = arguments.get("replacement", [])
+                end = start + max(len(replacement) - 1, 0)
+            changed_ranges.append([start, end])
+            apply_tool(document, operation["tool"], operation["arguments"])
+    if document != original:
+        buffer[firstline - 1:lastline] = document
+    return changed_ranges

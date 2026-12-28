@@ -1,0 +1,1276 @@
+" SPDX-License-Identifier: GPL-3.0-or-later
+" SPDX-CopyrightText: 2024 Gerhard Gappmeier <gappy1502@gmx.net>
+scriptencoding utf-8
+
+let s:popup = 0
+let s:timer = 0
+let s:bufnr = -1
+let s:source_winid = -1
+let s:conversation_bufnr = -1
+let s:conversation_winid = -1
+let s:firstline = 0
+let s:lastline = 0
+let s:session_range_mode = v:true
+let s:session_explain_mode = v:false
+let s:session_mode = 'build'
+let s:sandbox_session_approvals = {}
+let s:spinner_active = v:false
+let s:spinner_frame = 0
+let s:spinner_text = ''
+let s:spinner_line = 0
+let s:spinner_start = []
+let s:resume_conversation_insert = v:false
+let g:edit_in_progress = 0
+
+if empty(sign_getdefined('BasaltEditChange'))
+    call sign_define('BasaltEditChange', {'text': '>', 'texthl': 'DiffChange'})
+endif
+
+function! s:CloseProgress() abort
+    if s:timer != 0
+        call timer_stop(s:timer)
+        let s:timer = 0
+    endif
+    call basalt#edit#StopSpinner(v:false)
+endfunction
+
+function! basalt#edit#StartSpinner(text) abort
+    let s:spinner_active = v:true
+    let s:spinner_frame = 0
+    let s:spinner_text = 'Waiting for model response...'
+    let s:spinner_line = 0
+    let s:spinner_start = reltime()
+endfunction
+
+function! basalt#edit#StopSpinner(...) abort
+    if !s:spinner_active
+        return
+    endif
+    let s:spinner_active = v:false
+    if s:spinner_line > 0 && bufexists(s:conversation_bufnr)
+        let l:symbol = a:0 > 0 && a:1 ? '✓' : '✗'
+        let l:elapsed = empty(s:spinner_start) ? 0.0 : reltimefloat(reltime(s:spinner_start))
+        let l:text = substitute(s:spinner_text, '\.\.\.$',
+                    \ ' [' .. printf('%.1f', l:elapsed) .. 's]', '')
+        call setbufline(s:conversation_bufnr, s:spinner_line, l:symbol .. ' ' .. l:text)
+        call setbufvar(s:conversation_bufnr, 'basalt_fold_cache_tick', getbufvar(s:conversation_bufnr, 'changedtick'))
+    endif
+    let s:spinner_start = []
+endfunction
+
+function! basalt#edit#ShowSpinner() abort
+    if !s:spinner_active || !bufexists(s:conversation_bufnr)
+        return
+    endif
+    let l:line_count = getbufinfo(s:conversation_bufnr)[0].linecount
+    if s:spinner_line == 0
+        call appendbufline(s:conversation_bufnr, l:line_count - 1, ['⣾ ' .. s:spinner_text])
+        let s:spinner_line = l:line_count
+    endif
+endfunction
+
+function! s:Spin() abort
+    if !s:spinner_active
+        return
+    endif
+    let l:frames = ['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷']
+    let s:spinner_frame = (s:spinner_frame + 1) % len(l:frames)
+    if s:spinner_line > 0 && bufexists(s:conversation_bufnr)
+        call setbufline(s:conversation_bufnr, s:spinner_line, l:frames[s:spinner_frame] .. ' ' .. s:spinner_text)
+        call setbufvar(s:conversation_bufnr, 'basalt_fold_cache_tick', getbufvar(s:conversation_bufnr, 'changedtick'))
+    endif
+endfunction
+
+function! s:OpenConversation(request) abort
+    let s:source_winid = win_getid()
+    botright new
+    setlocal buftype=prompt bufhidden=hide noswapfile
+    setlocal filetype=markdown
+    setlocal nospell
+    " avoid showing _ as errors in Markdown
+    silent! syntax clear markdownError
+    syntax match BasaltEditSpinner /^[⣾⣽⣻⢿⡿⣟⣯⣷]/
+    syntax match BasaltEditCheckmark /^✓/
+    syntax match BasaltEditCross /^✗/
+    syntax match BasaltPlanPrompt /^\[Plan\]/ containedin=ALL
+    syntax match BasaltBuildPrompt /^\[Build\]/ containedin=ALL
+    setlocal wrap
+    setlocal modifiable
+    setlocal foldmethod=expr
+    setlocal foldexpr=basalt#edit#ConversationFold(v:lnum)
+    setlocal foldtext=basalt#edit#ConversationFoldText()
+    setlocal foldlevel=0
+    let b:basalt_edit_conversation = v:true
+    let b:basalt_stick_to_bottom = v:true
+    let b:basalt_edit_prompt_history = []
+    let b:basalt_edit_prompt_history_index = 0
+    augroup BasaltEditConversation
+        autocmd! * <buffer>
+        autocmd BufWinEnter,BufWritePost,InsertEnter,InsertLeave,CursorHold,CursorHoldI <buffer>
+                    \ call basalt#edit#SetupConversationFolding()
+        autocmd CursorMoved,CursorMovedI <buffer> call basalt#edit#UpdateStickScroll()
+        autocmd WinLeave <buffer> let b:basalt_stick_to_bottom = v:true
+    augroup END
+    let s:conversation_bufnr = bufnr('%')
+    let s:conversation_winid = win_getid()
+    let l:title = 'BasaltEdit'
+    let l:intro = empty(a:request) ? ['Type a request and press <Enter>.'] : split('Request: ' .. a:request, "\n", v:true)
+    call setline(1, [l:title, repeat('=', strdisplaywidth(l:title)), ''] + l:intro + [''])
+    call prompt_setcallback(s:conversation_bufnr, function('basalt#edit#PromptEntered'))
+    call prompt_setinterrupt(s:conversation_bufnr, function('basalt#edit#Interrupt'))
+    nnoremap <silent><buffer> <C-C> :call basalt#edit#Interrupt(0)<CR>
+    call prompt_setprompt(s:conversation_bufnr, '[' .. s:ModeLabel() .. '] >>> ')
+    inoremap <silent><buffer> <Tab> <C-R>=basalt#edit#ToggleMode()<CR>
+    inoremap <silent><buffer> <Up> <C-R>=basalt#edit#PromptHistory(-1)<CR>
+    inoremap <silent><buffer> <Down> <C-R>=basalt#edit#PromptHistory(1)<CR>
+endfunction
+
+function! s:ModeLabel() abort
+    return s:session_mode ==# 'plan' ? 'Plan' : 'Build'
+endfunction
+
+function! s:UpdateActivePrompt() abort
+    let l:old_prompt = prompt_getprompt(s:conversation_bufnr)
+    let l:new_prompt = '[' .. s:ModeLabel() .. '] >>> '
+    let l:line = getline('.')
+    let l:cursor_col = col('.')
+    if strpart(l:line, 0, strlen(l:old_prompt)) ==# l:old_prompt
+        let l:prompt_text = strpart(l:line, strlen(l:old_prompt))
+        let l:text_col = max([0, l:cursor_col - strlen(l:old_prompt) - 1])
+        let l:line_number = line('.')
+        call setline(l:line_number, l:new_prompt .. l:prompt_text)
+        call cursor(l:line_number, strlen(l:new_prompt) + l:text_col + 1)
+    endif
+    call prompt_setprompt(s:conversation_bufnr, l:new_prompt)
+endfunction
+
+function! basalt#edit#ToggleMode() abort
+    if g:edit_in_progress
+        return ''
+    endif
+    let s:session_mode = s:session_mode ==# 'plan' ? 'build' : 'plan'
+    if bufexists(s:conversation_bufnr)
+        let l:title = 'BasaltEdit'
+        call setbufline(s:conversation_bufnr, 1, l:title)
+        call setbufline(s:conversation_bufnr, 2, repeat('=', strdisplaywidth(l:title)))
+        call s:UpdateActivePrompt()
+    endif
+    return ''
+endfunction
+
+function! basalt#edit#PromptHistory(direction) abort
+    let l:history = get(b:, 'basalt_edit_prompt_history', [])
+    if empty(l:history)
+        return ''
+    endif
+    let l:index = get(b:, 'basalt_edit_prompt_history_index', len(l:history))
+    if a:direction < 0
+        let l:index = max([0, l:index - 1])
+    else
+        let l:index = min([len(l:history), l:index + 1])
+    endif
+    let b:basalt_edit_prompt_history_index = l:index
+    let l:text = l:index == len(l:history)
+                \ ? ''
+                \ : l:history[l:index]
+    " Replace the active prompt through insert mode; prompt buffers keep the
+    " editable prompt separate from the ordinary buffer lines.
+    return "\<C-E>\<C-U>" .. l:text
+endfunction
+
+function! basalt#edit#UpdateStickScroll() abort
+    if get(b:, 'basalt_internal_update', v:false)
+        return
+    endif
+    let b:basalt_stick_to_bottom = line('.') == line('$')
+endfunction
+
+function! basalt#edit#ConversationFoldText() abort
+    let l:start = getline(v:foldstart)
+    let l:label = substitute(l:start, '^#StartDiagnostic\s*', '', '')
+    let l:end = getline(v:foldend)
+    let l:status = substitute(l:end, '^#EndDiagnostic\s*', '', '')
+    if empty(l:label)
+        let l:label = 'diagnostic'
+    endif
+    let l:line_count = v:foldend - v:foldstart + 1
+    let l:prefix = '+-- ' .. l:line_count .. ' lines: '
+    if empty(l:status)
+        return l:prefix .. l:label
+    endif
+    return l:prefix .. l:label .. '  ' .. l:status
+endfunction
+
+function! s:ConversationFoldCache() abort
+    let l:tick = b:changedtick
+    if get(b:, 'basalt_fold_cache_tick', -1) == l:tick
+        return b:basalt_fold_cache
+    endif
+
+    let l:cache = {}
+    let l:inside = v:false
+    for l:lnum in range(1, line('$'))
+        let l:line = getline(l:lnum)
+        if l:line =~# '^#StartDiagnostic\>'
+            let l:cache[l:lnum] = 'a1'
+            let l:inside = v:true
+        elseif l:line =~# '^#EndDiagnostic\>'
+            let l:cache[l:lnum] = 's1'
+            let l:inside = v:false
+        elseif l:inside
+            let l:cache[l:lnum] = '='
+        else
+            let l:cache[l:lnum] = 0
+        endif
+    endfor
+    let b:basalt_fold_cache = l:cache
+    let b:basalt_fold_cache_tick = l:tick
+    return l:cache
+endfunction
+
+function! basalt#edit#ConversationFold(lnum) abort
+    return get(s:ConversationFoldCache(), a:lnum, 0)
+endfunction
+
+function! basalt#edit#SetupConversationFolding() abort
+    if get(b:, 'basalt_edit_conversation', v:false)
+        if &l:foldmethod !=# 'expr'
+            setlocal foldmethod=expr
+        endif
+        if &l:foldexpr !=# 'basalt#edit#ConversationFold(v:lnum)'
+            setlocal foldexpr=basalt#edit#ConversationFold(v:lnum)
+        endif
+    endif
+endfunction
+
+function! s:PrepareConversation(request) abort
+    if !bufexists(s:conversation_bufnr) || !win_gotoid(s:conversation_winid)
+        call s:OpenConversation(a:request)
+        return
+    endif
+    let l:line_count = getbufinfo(s:conversation_bufnr)[0].linecount
+    if getbufvar(s:conversation_bufnr, 'basalt_stick_to_bottom', v:true)
+        call win_execute(s:conversation_winid, 'silent! normal! G')
+    endif
+endfunction
+
+function! basalt#edit#AppendProgress(text) abort
+    if bufexists(s:conversation_bufnr)
+        let l:stick = getbufvar(s:conversation_bufnr, 'basalt_stick_to_bottom', v:true)
+        let l:internal_update = getbufvar(s:conversation_bufnr, 'basalt_internal_update', v:false)
+        call setbufvar(s:conversation_bufnr, 'basalt_internal_update', v:true)
+        try
+        let l:line_count = getbufinfo(s:conversation_bufnr)[0].linecount
+        call appendbufline(s:conversation_bufnr, l:line_count - 1, split(a:text, "\n", v:true))
+        if l:stick && s:conversation_winid != -1 && win_id2win(s:conversation_winid) != 0
+            call win_execute(s:conversation_winid, 'silent! normal! G')
+        endif
+        finally
+            call setbufvar(s:conversation_bufnr, 'basalt_internal_update', l:internal_update)
+        endtry
+    endif
+endfunction
+
+function! basalt#edit#AppendDiagnostic(title, content, ...) abort
+    if !bufexists(s:conversation_bufnr) || empty(a:content)
+        return
+    endif
+    let l:append = a:0 > 0 && a:1
+    let l:status = a:0 > 1 ? a:2 : ''
+    let l:internal_update = getbufvar(s:conversation_bufnr, 'basalt_internal_update', v:false)
+    let l:stick = getbufvar(s:conversation_bufnr, 'basalt_stick_to_bottom', v:true)
+    call setbufvar(s:conversation_bufnr, 'basalt_internal_update', v:true)
+    try
+    let l:line_count = getbufinfo(s:conversation_bufnr)[0].linecount
+    let l:end_line = -1
+    if l:append
+        let l:insert_at = -1
+        for l:idx in range(l:line_count, 1, -1)
+            if getbufline(s:conversation_bufnr, l:idx)[0] =~# '^#EndDiagnostic\>'
+                let l:insert_at = l:idx - 1
+                let l:end_line = l:idx
+                break
+            endif
+        endfor
+    else
+        let l:insert_at = l:line_count - 1
+    endif
+    if l:insert_at < 0
+        return
+    endif
+    let l:lines = l:append ? split(a:content, "\n", v:true) : ['#StartDiagnostic ' .. a:title] + split(a:content, "\n", v:true) + ['#EndDiagnostic']
+    call appendbufline(s:conversation_bufnr, l:insert_at, l:lines)
+    if l:append && !empty(l:status) && l:end_line >= 0
+        let l:n = len(l:lines)
+        for l:i in range(l:end_line, l:end_line + l:n)
+            if l:i > 0 && getbufline(s:conversation_bufnr, l:i)[0] =~# '^#EndDiagnostic\>'
+                call setbufline(s:conversation_bufnr, l:i, '#EndDiagnostic ' .. l:status)
+                break
+            endif
+        endfor
+    endif
+    if l:stick && s:conversation_winid != -1 && win_id2win(s:conversation_winid) != 0
+        " Keep diagnostic folds closed without toggling the fold under the cursor.
+        call win_execute(s:conversation_winid, 'silent! setlocal foldlevel=0')
+        call win_execute(s:conversation_winid, 'silent! normal! G')
+    endif
+    finally
+        call setbufvar(s:conversation_bufnr, 'basalt_internal_update', l:internal_update)
+    endtry
+endfunction
+
+function! basalt#edit#RefreshNERDTree() abort
+    if !exists('*NERDTreeRefreshRoot') && exists(':NERDTreeRefreshRoot') != 2
+        return
+    endif
+    for l:window in getwininfo()
+        if getbufvar(l:window.bufnr, '&filetype') !=# 'nerdtree'
+            continue
+        endif
+        if exists('*NERDTreeRefreshRoot')
+            call win_execute(l:window.winid, 'silent call NERDTreeRefreshRoot()')
+        else
+            call win_execute(l:window.winid, 'silent NERDTreeRefreshRoot')
+        endif
+    endfor
+endfunction
+
+function! basalt#edit#ShowFile(path) abort
+    let l:path = simplify(g:basalt_edit_cwd .. '/' .. a:path)
+    if !filereadable(l:path)
+        return
+    endif
+
+    let l:target_path = simplify(fnamemodify(l:path, ':p'))
+    let l:target_bufnr = bufnr(l:target_path)
+    let l:target_winid = -1
+
+    " Reuse a visible window already showing the tool-created file first.
+    if l:target_bufnr > 0
+        for l:winid in win_findbuf(l:target_bufnr)
+            if getbufvar(winbufnr(l:winid), '&filetype') !=# 'nerdtree'
+                let l:target_winid = l:winid
+                break
+            endif
+        endfor
+    endif
+
+    " Otherwise reuse an unmodified normal code window, never a NERDTree or
+    " conversation window. This avoids losing unrelated user edits.
+    if l:target_winid == -1
+        for l:window in getwininfo()
+            let l:bufnr = l:window.bufnr
+            if getbufvar(l:bufnr, '&buftype') ==# ''
+                        \ && getbufvar(l:bufnr, '&filetype') !=# 'nerdtree'
+                        \ && !getbufvar(l:bufnr, '&modified')
+                let l:target_winid = l:window.winid
+                break
+            endif
+        endfor
+    endif
+
+    " Open a split only if no reusable code window is available.
+    if l:target_winid == -1
+        botright new
+        let l:target_winid = win_getid()
+    endif
+
+    if !win_gotoid(l:target_winid)
+        return
+    endif
+    " The worker may have written the file since Vim last loaded it. An
+    " unmodified buffer can be refreshed safely; a modified one is preserved.
+    if expand('%:p') !=# l:target_path
+        execute 'edit! ' .. fnameescape(l:path)
+    elseif !&modified
+        execute 'edit! ' .. fnameescape(l:path)
+    endif
+    " Tool operations can update this file outside Vim while the buffer is open.
+    setlocal autoread
+    normal! gg
+endfunction
+
+function! basalt#edit#ShowChanges(ranges) abort
+    if s:source_winid == -1 || !win_gotoid(s:source_winid)
+        return
+    endif
+    if bufnr('%') != s:bufnr
+        execute 'buffer ' .. s:bufnr
+    endif
+    call sign_unplace('BasaltEdit', {'buffer': s:bufnr})
+    let l:seen = {}
+    for l:range in a:ranges
+        for l:line in range(l:range[0], l:range[1])
+            if !has_key(l:seen, l:line)
+                call sign_place(0, 'BasaltEdit', 'BasaltEditChange', s:bufnr, {'lnum': l:line, 'priority': 10})
+                let l:seen[l:line] = v:true
+            endif
+        endfor
+    endfor
+    if !empty(l:seen)
+        call cursor(a:ranges[0][0], 1)
+        normal! zz
+    endif
+endfunction
+
+function! basalt#edit#StripTrailingWhitespace(bufnr, ranges) abort
+    for l:range in a:ranges
+        for l:line_number in range(l:range[0], l:range[1])
+            let l:line = getbufline(a:bufnr, l:line_number)
+            if empty(l:line)
+                continue
+            endif
+            let l:clean = substitute(l:line[0], '\s\+$', '', '')
+            if l:clean !=# l:line[0]
+                call setbufline(a:bufnr, l:line_number, l:clean)
+            endif
+        endfor
+    endfor
+endfunction
+
+function! basalt#edit#SubmitMakeResult(request_id, result) abort
+    let l:result_json = json_encode(a:result)
+    python3 << EOF
+import json
+import vim
+BasaltEditor.submit_make_result(vim.eval('a:request_id'), json.loads(vim.eval('l:result_json')))
+EOF
+endfunction
+
+function! s:CollectMakeOutput(state, channel, message) abort
+    if !empty(a:message)
+        call add(a:state.output, a:message)
+    endif
+endfunction
+
+function! s:SandboxWrap(command, write_paths, ...) abort
+    if !get(g:, 'basalt_bwrap_enabled', v:false)
+        return a:command
+    endif
+    let l:bwrap = get(g:, 'basalt_bwrap_command', 'bwrap')
+    if type(l:bwrap) != v:t_string || empty(l:bwrap) || !executable(l:bwrap)
+        throw 'bubblewrap is enabled but was not found: ' .. string(l:bwrap)
+    endif
+    let l:root = simplify(fnamemodify(g:basalt_edit_cwd, ':p'))
+    let l:working_directory = a:0 > 0 ? a:1 : l:root
+    let l:command = [l:bwrap, '--die-with-parent', '--new-session', '--unshare-all',
+                \ '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
+    if get(g:, 'basalt_bwrap_network', v:false)
+        call filter(l:command, 'v:val !=# "--unshare-all"')
+    endif
+    for l:directory in ['/usr', '/usr/local', '/bin', '/sbin', '/lib', '/lib64', '/etc']
+        if isdirectory(l:directory)
+            call extend(l:command, ['--ro-bind', l:directory, l:directory])
+        endif
+    endfor
+    call extend(l:command, ['--ro-bind', l:root, l:root])
+    for l:relative in a:write_paths
+        if type(l:relative) != v:t_string || empty(l:relative)
+            throw 'bubblewrap write paths must be non-empty strings'
+        endif
+        let l:path = simplify(fnamemodify(l:root .. '/' .. l:relative, ':p'))
+        if l:path !=# l:root && strpart(l:path, 0, strlen(l:root) + 1) !=# l:root .. '/'
+                    \ || getftype(l:path) ==# 'link' || !isdirectory(l:path)
+            throw 'bubblewrap write path must be an existing project directory: ' .. l:relative
+        endif
+        call extend(l:command, ['--bind', l:path, l:path])
+    endfor
+    call extend(l:command, ['--chdir', l:working_directory, '--'] + a:command)
+    return l:command
+endfunction
+
+function! s:ConfirmSandbox(tool, command, ...) abort
+    if !get(g:, 'basalt_bwrap_enabled', v:false)
+        return v:true
+    endif
+    if !get(g:, 'basalt_bwrap_confirm', v:true)
+        return v:true
+    endif
+    let l:key = a:tool .. "\n" .. join(a:command, "\n")
+    if get(s:sandbox_session_approvals, l:key, v:false)
+        return v:true
+    endif
+    let l:summary = a:tool ==# 'execute' && get(g:, 'basalt_bwrap_execute_allow_project_write', v:false)
+                \ ? 'Run the selected executable with project files writable and network access disabled?'
+                \ : a:tool ==# 'execute'
+                \ ? 'Run the selected executable with project files read-only and network access disabled?'
+                \ : 'Run the configured checker with project files read-only and network access disabled?'
+    if a:tool ==# 'execute' && a:0 > 0
+        let l:display_command = join(map(copy(a:1), 'shellescape(v:val)'), ' ')
+        let l:summary = "Execute:\n  " .. l:display_command .. "\n\n" .. l:summary
+    endif
+    let l:choice = confirm(l:summary,
+                \ "Allow &Once\nAllow for &Session\n&Cancel", 3)
+    if l:choice == 2
+        let s:sandbox_session_approvals[l:key] = v:true
+        return v:true
+    endif
+    return l:choice == 1
+endfunction
+
+function! s:FinishMake(request_id, state, job, status) abort
+    try
+        let l:output = join(a:state.output, "\n")
+        let l:target = get(a:state, 'target', '[default]')
+        call setqflist([], 'r', {'lines': a:state.output, 'efm': a:state.errorformat})
+        let l:diagnostics = []
+        let l:error_count = 0
+        let l:warning_count = 0
+        for l:item in getqflist()
+            let l:type = toupper(get(l:item, 'type', ''))
+            let l:text = get(l:item, 'text', '')
+            let l:is_error = l:type ==# 'E' || l:text =~? '\<\(error\|fatal\)\>'
+            let l:is_warning = l:type ==# 'W' || l:text =~? '\<warning\>'
+            if l:is_error
+                let l:error_count += 1
+            elseif l:is_warning
+                let l:warning_count += 1
+            elseif a:status != 0
+                let l:error_count += 1
+            endif
+            if !l:is_error && !l:is_warning && a:status == 0
+                continue
+            endif
+            call add(l:diagnostics, {
+                        \ 'filename': get(l:item, 'filename', ''),
+                        \ 'lnum': get(l:item, 'lnum', 0),
+                        \ 'col': get(l:item, 'col', 0),
+                        \ 'type': get(l:item, 'type', ''),
+                        \ 'text': get(l:item, 'text', ''),
+                        \ })
+        endfor
+        if empty(l:diagnostics) && a:status != 0
+            let l:error_count = 1
+        endif
+        let l:ok = a:status == 0
+        let l:result = {
+                    \ 'ok': l:ok,
+                    \ 'message': l:ok ? (l:warning_count > 0 ? printf('Vim makeprg (target: %s) completed with warnings (%d)', l:target, l:warning_count) : printf('Vim makeprg (target: %s) completed successfully', l:target)) : printf('Vim makeprg (target: %s) failed (errors: %d, warnings: %d)', l:target, l:error_count, l:warning_count),
+                    \ 'output': l:output,
+                    \ 'diagnostics': l:diagnostics,
+                    \ }
+    catch
+        let l:result = {'ok': v:false, 'message': 'Vim makeprg (target: ' .. get(a:state, 'target', '[default]') .. ') failed: ' .. v:exception, 'output': join(a:state.output, "\n"), 'diagnostics': []}
+    endtry
+    call basalt#edit#SubmitMakeResult(a:request_id, l:result)
+endfunction
+
+function! basalt#edit#RunMake(request_id, arguments) abort
+    try
+        for l:buffer in getbufinfo({'bufloaded': 1})
+            call setbufvar(l:buffer.bufnr, '&autoread', 1)
+        endfor
+        let l:state = {
+                    \ 'output': [],
+                    \ 'errorformat': getbufvar(s:bufnr, '&errorformat'),
+                    \ 'target': '[default]',
+                    \ }
+        let l:options = {
+                    \ 'cwd': g:basalt_edit_cwd,
+                    \ 'out_cb': function('s:CollectMakeOutput', [l:state]),
+                    \ 'err_cb': function('s:CollectMakeOutput', [l:state]),
+                    \ 'exit_cb': function('s:FinishMake', [a:request_id, l:state]),
+                    \ }
+        if type(a:arguments) != v:t_string && type(a:arguments) != v:t_list
+            throw 'make arguments must be a string or list of target names'
+        endif
+        let l:targets = type(a:arguments) == v:t_list ? a:arguments : split(a:arguments)
+        let l:state.target = empty(l:targets) ? '[default]' : join(l:targets, ' ')
+        let l:command = getbufvar(s:bufnr, '&makeprg')
+        if type(l:command) != v:t_string
+            throw 'makeprg must be a string, got ' .. typename(l:command)
+        endif
+        for l:target in l:targets
+            if type(l:target) != v:t_string || l:target =~# '^-' || l:target !~# '^[A-Za-z0-9_./:+-]\+$'
+                throw 'make tool accepts only make target names; shell commands and options are not allowed'
+            endif
+            let l:command .= ' ' .. shellescape(l:target)
+        endfor
+        " makeprg may point to the secure scripts/mk helper, which provides
+        " its own bubblewrap sandbox and lives outside the project directory.
+        let l:job = job_start(['/bin/sh', '-c', l:command], l:options)
+        if type(l:job) == v:t_number && l:job == -1
+            throw 'failed to start configured makeprg'
+        endif
+    catch
+        call basalt#edit#SubmitMakeResult(a:request_id, {'ok': v:false, 'message': 'Vim makeprg (target: ' .. get(l:state, 'target', '[default]') .. ') failed: ' .. v:exception .. ' (' .. v:throwpoint .. ')', 'output': '', 'diagnostics': []})
+    endtry
+endfunction
+
+function! s:FinishCheck(request_id, state, job, status) abort
+    let l:output = join(a:state.output, "\n")
+    call setqflist([], 'r', {'lines': a:state.output, 'efm': a:state.errorformat})
+    let l:diagnostics = []
+    for l:item in getqflist()
+        call add(l:diagnostics, {
+                    \ 'filename': get(l:item, 'filename', ''),
+                    \ 'lnum': get(l:item, 'lnum', 0),
+                    \ 'col': get(l:item, 'col', 0),
+                    \ 'type': get(l:item, 'type', ''),
+                    \ 'text': get(l:item, 'text', ''),
+                    \ })
+    endfor
+    let l:result = {
+                \ 'ok': a:status == 0 && empty(l:diagnostics),
+                \ 'message': a:status == 0 && empty(l:diagnostics) ? 'checker completed without diagnostics' : 'checker returned diagnostics',
+                \ 'output': l:output,
+                \ 'diagnostics': l:diagnostics,
+                \ }
+    call basalt#edit#SubmitMakeResult(a:request_id, l:result)
+endfunction
+
+function! basalt#edit#RunCheck(request_id, ...) abort
+    try
+        let l:checker = get(g:, 'basalt_edit_checker', {})
+        if type(l:checker) != v:t_dict || type(get(l:checker, 'command', v:null)) != v:t_list
+            throw 'no valid checker is configured for this filetype'
+        endif
+        for l:argument in l:checker.command
+            if type(l:argument) != v:t_string || empty(l:argument)
+                throw 'checker command must be a list of non-empty strings'
+            endif
+        endfor
+        let l:arguments = a:0 > 0 && type(a:1) == v:t_dict ? a:1 : {}
+        let l:relative = get(l:arguments, 'path', '')
+        if empty(l:relative)
+            let l:relative = fnamemodify(bufname(s:bufnr), ':.')
+        endif
+        if empty(l:relative) || l:relative =~# '^\.\.[\\/]\|[\\/]\.\.[\\/]\|[\\/]\.\.$' || l:relative =~# '^/' || l:relative =~# '^[A-Za-z]:[\\/]'
+            throw 'checker path must be a project-relative file path'
+        endif
+        let l:path = simplify(g:basalt_edit_cwd .. '/' .. l:relative)
+        if getftype(l:path) ==# 'link' || !filereadable(l:path) || isdirectory(l:path)
+            throw 'checker path must be an existing regular file'
+        endif
+        let l:command = []
+        for l:argument in l:checker.command
+            call add(l:command, substitute(l:argument, '{path}', escape(l:relative, '\&'), 'g'))
+        endfor
+        if !executable(l:command[0])
+            throw 'checker executable was not found: ' .. l:command[0]
+        endif
+        let l:state = {'output': [], 'errorformat': get(l:checker, 'errorformat', '%f:%l:%c: %m')}
+        let l:options = {
+                    \ 'cwd': g:basalt_edit_cwd,
+                    \ 'out_cb': function('s:CollectMakeOutput', [l:state]),
+                    \ 'err_cb': function('s:CollectMakeOutput', [l:state]),
+                    \ 'exit_cb': function('s:FinishCheck', [a:request_id, l:state]),
+                    \ }
+        let l:wrapped = s:SandboxWrap(l:command, [])
+        if !s:ConfirmSandbox('vim-check', l:wrapped)
+            call basalt#edit#SubmitMakeResult(a:request_id, {'ok': v:false, 'message': 'sandboxed vim-check cancelled by user', 'output': '', 'diagnostics': []})
+            return
+        endif
+        let l:job = job_start(l:wrapped, l:options)
+        if type(l:job) == v:t_number && l:job == -1
+            throw 'failed to start configured checker'
+        endif
+    catch
+        call basalt#edit#SubmitMakeResult(a:request_id, {'ok': v:false, 'message': 'checker failed: ' .. v:exception, 'output': '', 'diagnostics': []})
+    endtry
+endfunction
+
+function! s:ExecuteDecisionFile() abort
+    return g:basalt_edit_cwd .. '/.basalt-execute.json'
+endfunction
+
+function! s:LoadExecuteDecisions() abort
+    let l:file = s:ExecuteDecisionFile()
+    if !filereadable(l:file) || getftype(l:file) ==# 'link'
+        return {}
+    endif
+    try
+        let l:decisions = json_decode(join(readfile(l:file), "\n"))
+        return type(l:decisions) == v:t_dict ? l:decisions : {}
+    catch
+        return {}
+    endtry
+endfunction
+
+function! s:SaveExecuteDecisions(decisions) abort
+    let l:file = s:ExecuteDecisionFile()
+    if getftype(l:file) ==# 'link'
+        throw 'execute decision file must not be a symbolic link'
+    endif
+    call writefile([json_encode(a:decisions)], l:file, 's')
+endfunction
+
+function! s:FinishExecute(request_id, state, job, status) abort
+    let a:state.finished = v:true
+    if a:state.timeout_timer != -1
+        call timer_stop(a:state.timeout_timer)
+    endif
+    if a:state.kill_timer != -1
+        call timer_stop(a:state.kill_timer)
+    endif
+    let l:output = join(a:state.output, "\n")
+    let l:timed_out = get(a:state, 'timed_out', v:false)
+    let l:label = get(a:state, 'sandboxed', v:false) ? 'Sandboxed execution' : 'Execution'
+    let l:result = {
+                \ 'ok': a:status == 0,
+                \ 'message': (l:timed_out ? tolower(l:label) .. ' timed out and was terminated' : a:status == 0 ? tolower(l:label) .. ' completed successfully' : tolower(l:label) .. ' failed') .. ' (Process exited with exit code ' .. a:status .. ')',
+                \ 'output': l:output,
+                \ 'exit_code': a:status,
+                \ 'decision': get(a:state, 'decision', 'allowed'),
+                \ }
+    call basalt#edit#SubmitMakeResult(a:request_id, l:result)
+endfunction
+
+function! s:SandboxProcessTree(pid) abort
+    let l:children = []
+    let l:file = '/proc/' .. a:pid .. '/task/' .. a:pid .. '/children'
+    if filereadable(l:file)
+        for l:child in split(join(readfile(l:file), ' '))
+            if l:child =~# '^\d\+$'
+                let l:children += s:SandboxProcessTree(str2nr(l:child)) + [l:child]
+            endif
+        endfor
+    endif
+    return l:children
+endfunction
+
+function! s:SignalSandboxProcess(job, signal) abort
+    let l:info = job_info(a:job)
+    let l:pid = get(l:info, 'process', 0)
+    if l:pid <= 0
+        return
+    endif
+    let l:pids = s:SandboxProcessTree(l:pid)
+    if a:signal ==# 'term'
+        call filter(l:pids, 's:SandboxProcessName(v:val) !=# "bwrap"')
+    endif
+    if a:signal ==# 'kill'
+        let l:pids += [string(l:pid)]
+    endif
+    if !empty(l:pids)
+        call system('/bin/kill -' .. a:signal .. ' ' .. join(l:pids, ' '))
+    endif
+endfunction
+
+function! s:SandboxProcessName(pid) abort
+    let l:file = '/proc/' .. a:pid .. '/comm'
+    return filereadable(l:file) ? get(readfile(l:file), 0, '') : ''
+endfunction
+
+function! basalt#edit#RunExecute(request_id, arguments) abort
+    try
+        if type(a:arguments) != v:t_dict || type(get(a:arguments, 'path', v:null)) != v:t_string || type(get(a:arguments, 'arguments', v:null)) != v:t_list
+            throw 'execute tool requires a path and argument list'
+        endif
+        let l:relative = a:arguments.path
+        let l:execute_cwd = get(a:arguments, 'cwd', getcwd())
+        let l:timeout = get(a:arguments, 'timeout', 30)
+        let l:kill_timeout = get(a:arguments, 'kill_timeout', 3)
+        if type(l:timeout) != v:t_number || l:timeout < 0
+            throw 'execute timeout must be a non-negative number of seconds'
+        endif
+        if type(l:kill_timeout) != v:t_number || l:kill_timeout < 0
+            throw 'execute kill_timeout must be a non-negative number of seconds'
+        endif
+        if type(l:execute_cwd) != v:t_string || empty(l:execute_cwd) || l:execute_cwd =~# '\.\.[\\/]\|^[A-Za-z]:[\\/]\|^/'
+            throw 'execute cwd must be project-relative and remain below the current directory'
+        endif
+        if empty(l:relative) || l:relative =~# '^\.\.[\\/]\|[\\/]\.\.[\\/]\|[\\/]\.\.$' || l:relative =~# '^[A-Za-z]:[\\/]'
+            throw 'execute path must be relative and remain below the current directory'
+        endif
+        if l:relative =~# '^/' && !get(g:, 'basalt_bwrap_enabled', v:false)
+            throw 'absolute system paths require bubblewrap'
+        endif
+        let l:is_absolute = l:relative =~# '^/'
+        let l:path = l:is_absolute ? simplify(l:relative) : simplify(g:basalt_edit_cwd .. '/' .. l:relative)
+        let l:execute_cwd = simplify(g:basalt_edit_cwd .. '/' .. l:execute_cwd)
+        if getftype(l:execute_cwd) ==# 'link' || !isdirectory(l:execute_cwd)
+            throw 'execute cwd must be an existing project directory'
+        endif
+        if get(g:, 'basalt_bwrap_enabled', v:false) && (l:is_absolute || l:relative !~# '[\\/]')
+                    \ && (l:is_absolute || getftype(l:path) !=# 'file' || !executable(l:path))
+            let l:path = l:is_absolute ? resolve(l:path) : exepath(l:relative)
+        endif
+        if get(g:, 'basalt_bwrap_enabled', v:false) && l:is_absolute
+                    \ && l:path !~# '^/usr/\|^/bin/\|^/sbin/\|^/lib/\|^/lib64/'
+            throw 'absolute path is outside the sandbox system paths'
+        endif
+        if empty(l:path) || getftype(l:path) ==# 'link' || !filereadable(l:path) || !executable(l:path) || isdirectory(l:path)
+            throw 'execute path must be an executable regular file'
+        endif
+        for l:argument in a:arguments.arguments
+            if type(l:argument) != v:t_string
+                throw 'execute arguments must be a list of strings'
+            endif
+        endfor
+
+        let l:sandboxed = get(g:, 'basalt_bwrap_enabled', v:false)
+        let l:decision = 'allowed'
+        if !l:sandboxed
+            let l:key = fnamemodify(l:path, ':.')
+            let l:decisions = s:LoadExecuteDecisions()
+            if get(l:decisions, l:key, '') !=# 'always'
+                let l:choice = confirm('Execute ' .. l:key .. '?', "Allow &Once\nAllow &Always\n&Cancel", 3)
+                if l:choice == 3 || l:choice == 0
+                    call basalt#edit#SubmitMakeResult(a:request_id, {'ok': v:false, 'message': 'execution cancelled by user', 'cancelled': v:true, 'decision': 'canceled', 'output': []})
+                    return
+                endif
+                if l:choice == 1
+                    let l:decision = 'allowed_once'
+                elseif l:choice == 2
+                    let l:decision = 'allowed_always'
+                    let l:decisions[l:key] = 'always'
+                    call s:SaveExecuteDecisions(l:decisions)
+                endif
+            else
+                let l:decision = 'allowed_always'
+            endif
+        else
+            let l:decision = 'sandboxed'
+        endif
+        let l:state = {
+                    \ 'output': [],
+                    \ 'sandboxed': l:sandboxed,
+                    \ 'finished': v:false,
+                    \ 'timed_out': v:false,
+                    \ 'timeout_timer': -1,
+                    \ 'kill_timer': -1,
+                    \ 'kill_timeout': l:kill_timeout,
+                    \ 'decision': l:decision,
+                    \ }
+        let l:options = {
+                    \ 'cwd': l:execute_cwd,
+                    \ 'out_cb': function('s:CollectMakeOutput', [l:state]),
+                    \ 'err_cb': function('s:CollectMakeOutput', [l:state]),
+                    \ 'exit_cb': function('s:FinishExecute', [a:request_id, l:state]),
+                    \ }
+        let l:command = [l:path] + a:arguments.arguments
+        let l:execute_command = copy(l:command)
+        if l:sandboxed
+            let l:write_paths = get(g:, 'basalt_bwrap_execute_allow_project_write', v:false) ? ['.'] : []
+            let l:command = s:SandboxWrap(l:command, l:write_paths, l:execute_cwd)
+            if !s:ConfirmSandbox('execute', l:command, l:execute_command)
+                call basalt#edit#SubmitMakeResult(a:request_id, {'ok': v:false, 'message': 'sandboxed execute cancelled by user', 'output': '', 'decision': 'canceled'})
+                return
+            endif
+        endif
+        let l:job = job_start(l:command, l:options)
+        if type(l:job) == v:t_number && l:job == -1
+            throw 'failed to start executable'
+        endif
+        let l:state.timeout_timer = timer_start(float2nr(l:timeout * 1000),
+                    \ {-> s:TimeoutExecute(a:request_id, l:state, l:job)})
+    catch
+        call basalt#edit#SubmitMakeResult(a:request_id, {'ok': v:false, 'message': 'execute failed: ' .. v:exception, 'output': []})
+    endtry
+endfunction
+
+function! s:TimeoutExecute(request_id, state, job) abort
+    if a:state.finished || job_status(a:job) ==# 'dead'
+        return
+    endif
+    let a:state.timed_out = v:true
+    call basalt#edit#AppendProgress('Terminating process...')
+    if get(a:state, 'sandboxed', v:false)
+        call s:SignalSandboxProcess(a:job, 'term')
+    else
+        call job_stop(a:job, 'term')
+    endif
+    let a:state.kill_timer = timer_start(float2nr(a:state.kill_timeout * 1000),
+                \ {-> s:KillExecute(a:request_id, a:state, a:job)})
+endfunction
+
+function! s:KillExecute(request_id, state, job) abort
+    if !a:state.finished
+        call basalt#edit#AppendProgress('Process did not terminate in time. Killing it ...')
+        if get(a:state, 'sandboxed', v:false)
+            call s:SignalSandboxProcess(a:job, 'kill')
+        else
+            call job_stop(a:job, 'kill')
+        endif
+    endif
+endfunction
+
+function! basalt#edit#EditCodeDone(status, ...) abort
+    call s:CloseProgress()
+    let g:edit_in_progress = 0
+
+    if s:resume_conversation_insert && bufexists(s:conversation_bufnr)
+        let s:resume_conversation_insert = v:false
+        if win_gotoid(s:conversation_winid)
+            startinsert
+        endif
+    endif
+
+    if a:status ==# 'Done'
+        echo 'BasaltEdit completed.'
+    elseif a:status ==# 'Cancelled'
+        echo 'BasaltEdit cancelled.'
+    else
+        let l:error = a:0 > 0 && !empty(a:1) ? a:1 : 'Unknown editing error'
+        echohl ErrorMsg
+        echom 'BasaltEdit: ' .. l:error
+        echohl None
+    endif
+    redraw!
+endfunction
+
+function! basalt#edit#PromptEntered(text) abort
+    if empty(a:text)
+        return
+    endif
+    if get(b:, 'basalt_internal_update', v:false)
+        return
+    endif
+    let s:resume_conversation_insert = v:true
+    stopinsert
+    let l:history = get(b:, 'basalt_edit_prompt_history', [])
+    if empty(l:history) || l:history[-1] !=# a:text
+        call add(l:history, a:text)
+    endif
+    let b:basalt_edit_prompt_history = l:history
+    let b:basalt_edit_prompt_history_index = len(l:history)
+    if g:edit_in_progress
+        call basalt#edit#AppendProgress('An BasaltEdit request is already running.')
+        return
+    endif
+    if !win_gotoid(s:source_winid) || !bufexists(s:bufnr)
+        echoerr 'BasaltEdit: source buffer is no longer available'
+        return
+    endif
+    if s:session_mode ==# 'plan'
+        let l:code = s:session_range_mode ? getline(s:firstline, s:lastline) : []
+        call s:StartEditSession(a:text, l:code, &filetype, {
+                    \ 'range_mode': s:session_range_mode,
+                    \ 'mode': 'plan',
+                    \ 'filename': fnamemodify(expand('%:p'), ':.') ,
+                    \ 'start_line': s:firstline,
+                    \ 'end_line': s:lastline,
+                    \ 'continue_history': v:true,
+                    \ })
+    elseif s:session_explain_mode
+        call basalt#edit#ExplainCode(s:firstline, s:lastline, v:true, a:text)
+    elseif s:session_range_mode
+        call s:EditCodeRange(a:text, s:firstline, s:lastline, v:true)
+    else
+        call s:EditWorkspace(a:text, v:true)
+    endif
+endfunction
+
+function! basalt#edit#Interrupt(...) abort
+    python3 << EOF
+import BasaltEditor
+BasaltEditor.cancel_edit()
+EOF
+    call basalt#edit#AppendProgress('Cancelling BasaltEdit...')
+endfunction
+
+function! basalt#edit#UpdateProgress(timer) abort
+    python3 << EOF
+import json
+import vim
+
+def vim_json(value):
+    # Keep supplementary Unicode characters intact when Vim parses the command.
+    return json.dumps(value, ensure_ascii=False)
+
+try:
+    events = BasaltEditor.get_progress_events()
+    start = int(vim.eval('g:basalt_edit_progress_index'))
+    for event in events[start:]:
+        if event.get('text', '').startswith('Waiting for model response'):
+            vim.command('call basalt#edit#StartSpinner(' + vim_json(event.get('text', '')) + ')')
+        else:
+            failed = event.get('fold_status') == 'FAILED' or event.get('text', '').startswith('Error:')
+            vim.command('call basalt#edit#StopSpinner(' + str(0 if failed else 1) + ')')
+
+        if not event.get('diagnostic') and not event.get('fold') and not event.get('fold_append'):
+            vim.command('call basalt#edit#AppendProgress(' + vim_json(event.get('text', '')) + ')')
+        if event.get('text', '').startswith('Waiting for model response'):
+            vim.command('call basalt#edit#ShowSpinner()')
+        if event.get('type') == 'make_request':
+            arguments = event.get('arguments', {}).get('arguments', '')
+            vim.command('call basalt#edit#RunMake(' + vim_json(event['request_id']) + ', ' + vim_json(arguments) + ')')
+        if event.get('type') == 'check_request':
+            vim.command('call basalt#edit#RunCheck(' + vim_json(event['request_id']) + ', ' + vim_json(event.get('arguments', {})) + ')')
+        if event.get('type') == 'execute_request':
+            vim.command('call basalt#edit#RunExecute(' + vim_json(event['request_id']) + ', ' + vim_json(event.get('arguments', {})) + ')')
+        if event.get('type') == 'todo_request':
+            vim.command('call basalt#todo#Write(' + vim_json(event['request_id']) + ', ' + vim_json(event.get('arguments', {})) + ')')
+        if event.get('fold'):
+            vim.command('call basalt#edit#AppendDiagnostic(' + vim_json(event.get('fold_title', event.get('tool', 'tool'))) + ', ' + vim_json(event.get('text', '')) + ')')
+        if event.get('fold_append'):
+            vim.command('call basalt#edit#AppendDiagnostic(' + vim_json(event.get('fold_title', event['fold_append'])) + ', ' + vim_json(event.get('fold_content', event.get('text', ''))) + ', 1, ' + vim_json(event.get('fold_status', '')) + ')')
+        if event.get('diagnostic'):
+            diagnostic = event['diagnostic']
+            vim.command('call basalt#edit#AppendDiagnostic(' + vim_json(diagnostic.get('title', 'tool output')) + ', ' + vim_json(diagnostic.get('content', '')) + ')')
+        if event.get('tool') in ('create_file', 'create_folder', 'delete_file', 'delete_folder') and event.get('path'):
+            vim.command('call basalt#edit#RefreshNERDTree()')
+        if event.get('tool') in ('create_file', 'insert_lines', 'delete_lines', 'replace_lines', 'write_file', 'chmod') and event.get('path'):
+            vim.command('call basalt#edit#ShowFile(' + vim_json(event['path']) + ')')
+    vim.command('let g:basalt_edit_progress_index = ' + str(len(events)))
+
+    result, operations, error = BasaltEditor.get_job_status()
+    if result != 'InProgress':
+        if result == 'Done' and operations:
+            bufnr = int(vim.eval('g:basalt_edit_bufnr'))
+            firstline = int(vim.eval('g:basalt_edit_firstline'))
+            lastline = int(vim.eval('g:basalt_edit_lastline'))
+            expected_tick = int(vim.eval('g:basalt_edit_changedtick'))
+            current_tick = int(vim.eval(f'getbufvar({bufnr}, "changedtick")'))
+            if current_tick != expected_tick:
+                result = 'Error'
+                error = 'buffer changed while BasaltEdit was running'
+            else:
+                changed_ranges = BasaltEditor.apply_operations(bufnr, firstline, lastline, operations)
+                vim.command('call basalt#edit#StripTrailingWhitespace(' + str(bufnr) + ', ' + vim_json(changed_ranges) + ')')
+                vim.command('call basalt#edit#ShowChanges(' + vim_json(changed_ranges) + ')')
+        vim.command('call basalt#edit#EditCodeDone(' + vim_json(result) + ', ' + vim_json(error or '') + ')')
+except Exception as exception:
+    vim.command('call basalt#edit#EditCodeDone("Error", ' + vim_json(str(exception)) + ')')
+EOF
+    call s:Spin()
+endfunction
+
+function! s:StartEditSession(request, code, filetype, settings) abort
+    if g:edit_in_progress
+        echo 'An BasaltEdit request is already running.'
+        return
+    endif
+
+    let s:bufnr = bufnr('%')
+    let s:firstline = get(a:settings, 'start_line', 1)
+    let s:lastline = get(a:settings, 'end_line', line('$'))
+    let s:session_range_mode = get(a:settings, 'range_mode', v:true)
+    let s:session_explain_mode = get(a:settings, 'explain_mode', v:false)
+    let s:session_mode = get(a:settings, 'mode', get(g:, 'basalt_edit_mode', 'build'))
+    let g:basalt_edit_bufnr = s:bufnr
+    let g:basalt_edit_firstline = s:firstline
+    let g:basalt_edit_lastline = s:lastline
+    let g:basalt_edit_changedtick = b:changedtick
+    let g:basalt_edit_cwd = getcwd()
+    let g:basalt_edit_checker = get(a:settings, 'checker', {})
+
+    let l:session_settings = {
+                \ 'url': g:basalt_host,
+                \ 'model': g:basalt_edit_model,
+                \ 'options': g:basalt_edit_options,
+                \ 'reasoning_effort': g:basalt_edit_reasoning_effort,
+                \ 'timeout': max([g:basalt_timeout, 300]),
+                \ 'use_agents_md_file': g:basalt_use_agents_md_file ? v:true : v:false,
+                \ 'use_claude_md_file': g:basalt_use_claude_md_file ? v:true : v:false,
+                \ 'credentialname': g:basalt_credentialname,
+                \ 'cwd': getcwd(),
+                \ 'continue_history': get(a:settings, 'continue_history', v:false),
+                \ 'instructions': get(g:, 'basalt_edit_instructions', ''),
+                \ 'stop_on_error': get(g:, 'basalt_stop_on_error', v:false),
+                \ 'show_llm_request': get(g:, 'basalt_show_llm_request', v:false),
+                \ 'max_operations': get(g:, 'basalt_edit_max_operations', 64),
+                \ 'mode': get(g:, 'basalt_edit_mode', 'build'),
+                \ 'extract_max_size': get(g:, 'basalt_extract_max_size', 100 * 1024 * 1024),
+                \ 'sandbox_system_tools': get(g:, 'basalt_bwrap_enabled', v:false),
+                \ }
+    let l:session_settings = extend(l:session_settings, a:settings)
+    let l:code_json = json_encode(a:code)
+    let l:settings_json = json_encode(l:session_settings)
+    let l:request_json = json_encode(a:request)
+    let l:filetype_json = json_encode(a:filetype)
+    let l:log_level = basalt#logger#PythonLogLevel(g:basalt_debug)
+
+    let g:edit_in_progress = 1
+    let g:basalt_edit_progress_index = 0
+    let s:source_winid = win_getid()
+    call s:PrepareConversation(a:request)
+
+    python3 << EOF
+import json
+import vim
+
+request = json.loads(vim.eval('l:request_json'))
+code = json.loads(vim.eval('l:code_json'))
+filetype = json.loads(vim.eval('l:filetype_json'))
+settings = json.loads(vim.eval('l:settings_json'))
+BasaltEditor.SetLogLevel(int(vim.eval('l:log_level')))
+BasaltEditor.start_vim_edit_code(request, code, filetype, settings)
+EOF
+
+    let s:timer = timer_start(100, {-> basalt#edit#UpdateProgress(0)}, {'repeat': -1})
+endfunction
+
+function! s:EditCodeRange(request, start_line, end_line, ...) abort
+    let l:settings = {
+                \ 'range_mode': v:true,
+                \ 'filename': fnamemodify(expand('%:p'), ':.') ,
+                \ 'start_line': a:start_line,
+                \ 'end_line': a:end_line,
+                \ 'continue_history': a:0 > 0 ? a:1 : v:false,
+                \ }
+    call s:StartEditSession(a:request, getline(a:start_line, a:end_line), &filetype, l:settings)
+endfunction
+
+function! s:EditWorkspace(request, ...) abort
+    let l:settings = {'range_mode': v:false, 'continue_history': a:0 > 0 ? a:1 : v:false}
+    if a:0 > 0 && type(a:1) == v:t_dict
+        let l:settings = extend(l:settings, a:1)
+    endif
+    call s:StartEditSession(a:request, [], '', l:settings)
+endfunction
+
+function! s:StartInteractivePrompt(start_line, end_line, range_count) abort
+    let s:bufnr = bufnr('%')
+    let s:firstline = a:start_line
+    let s:lastline = a:end_line
+    let s:session_range_mode = a:range_count > 0
+    let s:session_explain_mode = v:false
+    let s:session_mode = get(g:, 'basalt_edit_mode', 'build')
+    let s:source_winid = win_getid()
+    call s:OpenConversation('')
+    call cursor(line('$'), 1)
+    startinsert
+endfunction
+
+function! basalt#edit#EditCode(request) range abort
+    call s:EditCodeRange(a:request, a:firstline, a:lastline)
+endfunction
+
+function! basalt#edit#ExplainCode(start_line, end_line, ...) abort
+    let l:request = a:0 > 1 ? a:2 : 'Explain the selected code. You can inspect related files when relevant, but avoid this if not needed.'
+    let l:settings = {
+                \ 'range_mode': v:true,
+                \ 'explain_mode': v:true,
+                \ 'filename': fnamemodify(expand('%:p'), ':.'),
+                \ 'start_line': a:start_line,
+                \ 'end_line': a:end_line,
+                \ 'continue_history': a:0 > 0 ? a:1 : v:false,
+                \ }
+    call s:StartEditSession(
+                \ l:request,
+                \ getline(a:start_line, a:end_line), &filetype, l:settings)
+endfunction
+
+function! basalt#edit#EditCommand(request, start_line, end_line, range_count) abort
+    if empty(a:request)
+        call s:StartInteractivePrompt(a:start_line, a:end_line, a:range_count)
+        return
+    endif
+    if a:range_count == 0
+        call s:EditWorkspace(a:request)
+    else
+        call s:EditCodeRange(a:request, a:start_line, a:end_line)
+    endif
+endfunction
+
+function! basalt#edit#QuickFix() abort
+    let l:filetype = &filetype
+    let l:compiled = index(['c', 'cpp', 'objc', 'objcpp', 'rust'], l:filetype) >= 0
+    let l:checker = get(get(g:, 'basalt_quickfix_checkers', {}), l:filetype, {})
+    let l:build_output = ''
+    let l:check_status = -1
+    if l:compiled
+        try
+            " Run the initial build before starting the worker so its first prompt
+            " already contains the current diagnostics.
+            call execute('silent make!')
+            let l:diagnostics = []
+            for l:item in getqflist()
+                let l:type = toupper(get(l:item, 'type', ''))
+                let l:text = get(l:item, 'text', '')
+                if l:type !~# '^[EW]$' && l:text !~? '\<\(error\|fatal\|warning\)\>'
+                    continue
+                endif
+                let l:filename = get(l:item, 'filename', '')
+                if empty(l:filename) && get(l:item, 'bufnr', 0) > 0
+                    let l:filename = bufname(l:item.bufnr)
+                endif
+                let l:location = l:filename
+                if get(l:item, 'lnum', 0) > 0
+                    let l:location ..= ':' .. l:item.lnum
+                    if get(l:item, 'col', 0) > 0
+                        let l:location ..= ':' .. l:item.col
+                    endif
+                endif
+                let l:diagnostic = get(l:item, 'text', '')
+                if !empty(l:location)
+                    let l:diagnostic = l:location .. ': ' .. l:diagnostic
+                endif
+                if !empty(l:diagnostic)
+                    call add(l:diagnostics, l:diagnostic)
+                endif
+            endfor
+            let l:build_output = join(l:diagnostics, "\n")
+            let l:check_status = empty(l:diagnostics) ? 0 : 1
+            redraw!
+        catch
+            let l:build_output = 'Vim :make failed: ' .. v:exception
+        endtry
+    elseif type(l:checker) == v:t_dict && type(get(l:checker, 'command', v:null)) == v:t_list
+        try
+            let l:relative = fnamemodify(expand('%:p'), ':.')
+            if empty(l:relative) || l:relative =~# '^\.\.[\\/]\|[\\/]\.\.[\\/]\|[\\/]\.\.$'
+                throw 'current buffer is outside the checker workspace'
+            endif
+            let l:checker_command = []
+            for l:argument in l:checker.command
+                call add(l:checker_command, substitute(l:argument, '{path}', escape(l:relative, '\&'), 'g'))
+            endfor
+            if empty(l:checker_command) || !executable(l:checker_command[0])
+                throw 'checker executable was not found: ' .. (empty(l:checker_command) ? '[none]' : l:checker_command[0])
+            endif
+            let l:build_output = join(systemlist(l:checker_command), "\n")
+            let l:check_status = v:shell_error
+            call setqflist([], 'r', {'lines': split(l:build_output, "\n", v:true), 'efm': get(l:checker, 'errorformat', '%f:%l:%c: %m')})
+            redraw!
+        catch
+            let l:build_output = 'Checker failed: ' .. v:exception
+            let l:check_status = -1
+        endtry
+        if l:check_status == -1
+            echo l:build_output
+            redraw!
+            return
+        endif
+    else
+        let l:build_output = 'No checker is configured for filetype ' .. (empty(l:filetype) ? '[unknown]' : l:filetype) .. '.'
+    endif
+
+    if l:check_status == 0
+        call s:OpenConversation('No errors, nothing to fix.')
+        return
+    endif
+
+    let l:report = l:build_output
+    if empty(l:report)
+        let l:report = l:compiled ? 'Vim :make completed without diagnostics.' : 'Checker completed without diagnostics.'
+    endif
+    let l:report = substitute(l:report, '\%x00', "\n", 'g')
+    if l:compiled
+        let l:prompt = "We are in Vim-Basalt AI assisted QuickFix mode to fix build issues.\n\n"
+                    \ .. "Current build results from Vim :make:\n```\n" .. l:report .. "\n```\n\n"
+                    \ .. 'Fix all reported errors and warnings using the supplied BasaltEdit tools. '
+                    \ .. 'Repeat the build, diagnosis, and fix cycle until the build succeeds. '
+                    \ .. 'Use `vim-make` tool to verify after making changes. '
+                    \ .. 'Never use the execute tool for compiling. '
+                    \ .. 'At the end, provide a concise summary of the changes made and the final build status.'
+        call s:EditWorkspace(l:prompt, {'quickfix_mode': v:true})
+    else
+        let l:checker_name = type(l:checker) == v:t_dict && type(get(l:checker, 'command', v:null)) == v:t_list ? join(l:checker.command, ' ') : '[none]'
+        let l:prompt = "We are in Vim-Basalt AI assisted QuickFix mode to fix script-language issues.\n\n"
+                    \ .. "Current checker results from " .. l:checker_name .. ":\n```\n" .. l:report .. "\n```\n\n"
+                    \ .. 'Fix all reported errors and warnings using the supplied BasaltEdit tools. '
+                    \ .. 'Repeat the checker, diagnosis, and fix cycle until the checker succeeds. '
+                    \ .. 'Use the `vim-check` tool after making changes. Do not use vim-make. '
+                    \ .. 'At the end, provide a concise summary of the changes made and the final checker status.'
+        call s:EditWorkspace(l:prompt, {'checker': l:checker, 'quickfix_checker': v:true})
+    endif
+endfunction
+
+function! basalt#edit#InitAgents() abort
+    let l:prompt_file = g:basalt_plugin_dir .. '/agents_prompt.md'
+    if !filereadable(l:prompt_file)
+        echoerr 'BasaltInitAgents: agents_prompt.md was not found'
+        return
+    endif
+    call s:EditWorkspace(join(readfile(l:prompt_file), "\n"))
+endfunction
+
+function! basalt#edit#EditPrompt() range abort
+    let l:prompt = input('Enter prompt: ', '', 'file')
+    if !empty(l:prompt)
+        call s:EditCodeRange(l:prompt, a:firstline, a:lastline)
+    endif
+endfunction
